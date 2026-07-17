@@ -5,6 +5,7 @@
 
 pan: a owl:Ontology ;
     rdfs:label "Pan media store ontology" ;
+    owl:versionInfo "0.1.0" ;
     rdfs:comment "Identity + location + provenance facts Pan authors for every stored media object." .
 
 pan:Media a owl:Class ;
@@ -37,4 +38,4 @@ pan:createdAt a owl:DatatypeProperty ;
     rdfs:domain pan:Media ;
     rdfs:range xsd:dateTime ;
     rdfs:label "created at" ;
-    rdfs:comment "RFC3339 timestamp of when the object entered this store." .
+    rdfs:comment "RFC3339 timestamp of when the object entered this store. CONTRACT: this is the cross-store time-anchor shared with pool:createdAt and weave:timestamp (all xsd:dateTime) — cross-graph time-window joins depend on the shared datatype; never narrow it to xsd:date or a custom format." .
