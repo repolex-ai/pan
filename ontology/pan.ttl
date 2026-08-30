@@ -102,10 +102,15 @@ pan:count a owl:DatatypeProperty ;
     rdfs:label "count" ;
     rdfs:comment "How many items the referenced file holds — so the image can answer 'how many regions?' without opening anything, and a short read is detectable." .
 
+pan:mediaPath a owl:DatatypeProperty ;
+    rdfs:domain pan:Media ; rdfs:range xsd:string ;
+    rdfs:label "media path" ;
+    rdfs:comment "On-disk location of the media bytes, relative to the storage root." .
+
 pan:blobPath a owl:DatatypeProperty ;
     rdfs:domain pan:Media ; rdfs:range xsd:string ;
     rdfs:label "blob path" ;
-    rdfs:comment "On-disk location of the media bytes, relative to the storage root." .
+    rdfs:comment "Legacy alias for media path." .
 
 pan:mediaType a owl:DatatypeProperty ;
     rdfs:domain pan:Media ; rdfs:range xsd:string ;
