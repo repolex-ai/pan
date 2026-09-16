@@ -7,7 +7,7 @@
 <https://repolex.ai/ontology/pan> a owl:Ontology ;
     rdfs:label "Pan media store ontology" ;
     rdfs:comment "Identity, location, timing and model-derived enrichment facts Pan records for stored media." ;
-    owl:versionInfo "0.3.6" .
+    owl:versionInfo "0.3.7" .
 
 pan:Store a owl:Class ;
     rdfs:subClassOf git-lex:Thing ;
@@ -167,7 +167,12 @@ pan:dateCreated a owl:DatatypeProperty ;
 pan:Enrichment a owl:Class ;
     rdfs:subClassOf git-lex:Thing ;
     rdfs:label "Enrichment" ;
-    rdfs:comment "A reference to one stage's output file for one media object: which model, where the file is, how many items, when produced. The image's own index of what exists for it." .
+    rdfs:comment "A reference to one stage's output file for one media object: which model, where the file is, when produced. The image's own index of what exists for it." .
+
+pan:RegionData a owl:Class ;
+    rdfs:subClassOf pan:Enrichment ;
+    rdfs:label "Region data" ;
+    rdfs:comment "The reference to one segmentation run's file of regions; the only reference that carries a count." .
 
 pan:Region a owl:Class ;
     rdfs:subClassOf git-lex:Thing ;
@@ -197,7 +202,7 @@ pan:Thumbnail a owl:Class ;
 pan:regionData a owl:ObjectProperty ;
     rdfs:label "region data" ;
     rdfs:comment "Reference to a segmentation output file holding this image's regions." ;
-    rdfs:domain pan:Image ; rdfs:range pan:Enrichment .
+    rdfs:domain pan:Image ; rdfs:range pan:RegionData .
 
 pan:poseData a owl:ObjectProperty ;
     rdfs:label "pose data" ;
@@ -277,8 +282,8 @@ pan:path a owl:DatatypeProperty ;
 
 pan:count a owl:DatatypeProperty ;
     rdfs:label "count" ;
-    rdfs:comment "How many records the referenced file holds. Written only on region and pose references, where one run yields many; never on caption or vector references." ;
-    rdfs:domain pan:Enrichment ;
+    rdfs:comment "How many regions the referenced segmentation file holds. Only on a RegionData reference; no other reference carries a count." ;
+    rdfs:domain pan:RegionData ;
     rdfs:range xsd:integer .
 
 pan:descriptor a owl:DatatypeProperty ;
@@ -349,8 +354,10 @@ pan:Enrichment rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty git-lex:id ; owl:cardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:model      ; owl:cardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:path       ; owl:cardinality 1 ] ,
-    [ a owl:Restriction ; owl:onProperty pan:count      ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:producedDate ; owl:cardinality 1 ] .
+
+pan:RegionData rdfs:subClassOf
+    [ a owl:Restriction ; owl:onProperty pan:count      ; owl:cardinality 1 ] .
 
 pan:Region rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty git-lex:id ; owl:cardinality 1 ] ,
