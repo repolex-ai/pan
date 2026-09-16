@@ -7,7 +7,7 @@
 <https://repolex.ai/ontology/pan> a owl:Ontology ;
     rdfs:label "Pan media store ontology" ;
     rdfs:comment "Identity, location, timing and model-derived enrichment facts Pan records for stored media." ;
-    owl:versionInfo "0.3.4" .
+    owl:versionInfo "0.3.5" .
 
 pan:Store a owl:Class ;
     rdfs:subClassOf git-lex:Thing ;
@@ -150,11 +150,19 @@ pan:sceneLocation a owl:DatatypeProperty ;
     rdfs:domain pan:Image ;
     rdfs:range xsd:string .
 
-pan:importedFrom a owl:DatatypeProperty ;
-    rdfs:label "imported from" ;
-    rdfs:comment "For migrated media: the source path this object was imported from, so a re-run recognises what it already brought over." ;
+pan:id a owl:ObjectProperty ;
+    owl:equivalentProperty git-lex:id ;
+    rdfs:label "id" ;
+    rdfs:comment "Which Thing this media IS, written <pan/Image/id>; the file spelling of git-lex:id. Never write the bare token." ;
     rdfs:domain pan:Media ;
-    rdfs:range xsd:string .
+    rdfs:range git-lex:Thing .
+
+pan:dateCreated a owl:DatatypeProperty ;
+    owl:equivalentProperty git-lex:dateCreated ;
+    rdfs:label "date created" ;
+    rdfs:comment "When Pan created this record, RFC3339 system local time; the file spelling of git-lex:dateCreated. Written by pand, never by hand." ;
+    rdfs:domain pan:Media ;
+    rdfs:range xsd:dateTime .
 
 pan:Enrichment a owl:Class ;
     rdfs:subClassOf git-lex:Thing ;
@@ -218,7 +226,7 @@ pan:pose a owl:ObjectProperty ;
 
 pan:captionItem a owl:ObjectProperty ;
     rdfs:label "caption item" ;
-    rdfs:comment "One Caption record of this media. (NAME OPEN — pan:caption carries the current text on the media itself.)" ;
+    rdfs:comment "One Caption record of this media. The descriptions on the media are the current values; this record keeps the model's whole answer." ;
     rdfs:domain pan:Media ; rdfs:range pan:Caption .
 
 pan:embedding a owl:ObjectProperty ;
@@ -232,8 +240,9 @@ pan:thumbnail a owl:ObjectProperty ;
     rdfs:domain pan:Media ; rdfs:range pan:Thumbnail .
 
 pan:relatedToId a owl:ObjectProperty ;
+    owl:equivalentProperty git-lex:relatedToId ;
     rdfs:label "relatedToId" ;
-    rdfs:comment "The Thing this media relates to (its Moment), written <ns/Class/id> — never the bare token." ;
+    rdfs:comment "The Thing this media relates to (its Moment), written <ns/Class/id>; the file spelling of git-lex:relatedToId. Never the bare token." ;
     rdfs:domain pan:Media ; rdfs:range git-lex:Thing .
 
 pan:model a owl:DatatypeProperty ;
@@ -332,7 +341,6 @@ pan:Media rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty pan:readyDate    ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:width      ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:height     ; owl:maxCardinality 1 ] ,
-    [ a owl:Restriction ; owl:onProperty pan:caption    ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:thumbnail  ; owl:maxCardinality 1 ] .
 
 pan:Enrichment rdfs:subClassOf
