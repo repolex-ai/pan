@@ -7,7 +7,7 @@
 <https://repolex.ai/ontology/pan> a owl:Ontology ;
     rdfs:label "Pan media store ontology" ;
     rdfs:comment "Identity, location, timing and model-derived enrichment facts Pan records for stored media." ;
-    owl:versionInfo "0.3.7" .
+    owl:versionInfo "0.3.8" .
 
 pan:Store a owl:Class ;
     rdfs:subClassOf git-lex:Thing ;
@@ -164,10 +164,32 @@ pan:dateCreated a owl:DatatypeProperty ;
     rdfs:domain pan:Media ;
     rdfs:range xsd:dateTime .
 
+pan:RatingValue a rdfs:Datatype ;
+    owl:onDatatype xsd:integer ;
+    owl:withRestrictions ( [ xsd:minInclusive 0 ] [ xsd:maxInclusive 5 ] ) .
+
+pan:rating a owl:DatatypeProperty ;
+    rdfs:label "rating" ;
+    rdfs:comment "Star rating 0 to 5 set by a person. Overwrite the value; do not repeat the key." ;
+    rdfs:domain pan:Media ;
+    rdfs:range pan:RatingValue .
+
+pan:isPicked a owl:DatatypeProperty ;
+    rdfs:label "is picked" ;
+    rdfs:comment "true when a person picked this media. Set or unset it; never write false to mean unknown." ;
+    rdfs:domain pan:Media ;
+    rdfs:range xsd:boolean .
+
+pan:isRejected a owl:DatatypeProperty ;
+    rdfs:label "is rejected" ;
+    rdfs:comment "true when a person rejected this media. Set or unset it; never write false to mean unknown." ;
+    rdfs:domain pan:Media ;
+    rdfs:range xsd:boolean .
+
 pan:Enrichment a owl:Class ;
     rdfs:subClassOf git-lex:Thing ;
     rdfs:label "Enrichment" ;
-    rdfs:comment "A reference to one stage's output file for one media object: which model, where the file is, when produced. The image's own index of what exists for it." .
+    rdfs:comment "A reference to one stage's output file for one media object: which model, where the file is, when produced, and (pan:item) the records it holds. The image's own index of what exists for it." .
 
 pan:RegionData a owl:Class ;
     rdfs:subClassOf pan:Enrichment ;
@@ -219,25 +241,10 @@ pan:vectorData a owl:ObjectProperty ;
     rdfs:comment "Reference to an embedding vector file (.npy). One per embedding model." ;
     rdfs:domain pan:Media ; rdfs:range pan:Enrichment .
 
-pan:region a owl:ObjectProperty ;
-    rdfs:label "region" ;
-    rdfs:comment "One Region of this image." ;
-    rdfs:domain pan:Image ; rdfs:range pan:Region .
-
-pan:pose a owl:ObjectProperty ;
-    rdfs:label "pose" ;
-    rdfs:comment "One Pose found in this image." ;
-    rdfs:domain pan:Image ; rdfs:range pan:Pose .
-
-pan:captionItem a owl:ObjectProperty ;
-    rdfs:label "caption item" ;
-    rdfs:comment "One Caption record of this media. The descriptions on the media are the current values; this record keeps the model's whole answer." ;
-    rdfs:domain pan:Media ; rdfs:range pan:Caption .
-
-pan:embedding a owl:ObjectProperty ;
-    rdfs:label "embedding" ;
-    rdfs:comment "One Embedding of this media." ;
-    rdfs:domain pan:Media ; rdfs:range pan:Embedding .
+pan:item a owl:ObjectProperty ;
+    rdfs:label "item" ;
+    rdfs:comment "One record this reference's file holds. Reach records through here; never link them from the image." ;
+    rdfs:domain pan:Enrichment ; rdfs:range git-lex:Thing .
 
 pan:thumbnail a owl:ObjectProperty ;
     rdfs:label "thumbnail" ;
@@ -348,7 +355,10 @@ pan:Media rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty pan:readyDate    ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:width      ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:height     ; owl:maxCardinality 1 ] ,
-    [ a owl:Restriction ; owl:onProperty pan:thumbnail  ; owl:maxCardinality 1 ] .
+    [ a owl:Restriction ; owl:onProperty pan:thumbnail  ; owl:maxCardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:rating     ; owl:maxCardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:isPicked   ; owl:maxCardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:isRejected ; owl:maxCardinality 1 ] .
 
 pan:Enrichment rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty git-lex:id ; owl:cardinality 1 ] ,
