@@ -7,7 +7,7 @@
 <https://repolex.ai/ontology/pan> a owl:Ontology ;
     rdfs:label "Pan media store ontology" ;
     rdfs:comment "Identity, location, timing and model-derived enrichment facts Pan records for stored media." ;
-    owl:versionInfo "0.4.0" .
+    owl:versionInfo "0.4.1" .
 
 pan:Store a owl:Class ;
     rdfs:subClassOf git-lex:Thing ;
@@ -211,6 +211,47 @@ pan:inPhotoset a owl:ObjectProperty ;
     rdfs:domain pan:Media ;
     rdfs:range pan:Photoset .
 
+pan:Instance a owl:Class ;
+    rdfs:subClassOf git-lex:Thing ;
+    rdfs:label "Instance" ;
+    rdfs:comment "One pand deployment: its primary graph, an optional pan-ui cache graph, its storage root, its mode and its port. Written by pand at start; never authored." .
+
+pan:primaryGraph a owl:DatatypeProperty ;
+    rdfs:label "primary graph" ;
+    rdfs:comment "Endpoint URI or named graph of the primary persistent store. Do not put a file path here; that is pan:fsRoot." ;
+    rdfs:domain pan:Instance ;
+    rdfs:range xsd:string .
+
+pan:localGraph a owl:DatatypeProperty ;
+    rdfs:label "local graph" ;
+    rdfs:comment "The pan-ui local cache graph, in memory or ephemeral, when one exists. Absent means pan-ui reads the primary graph directly." ;
+    rdfs:domain pan:Instance ;
+    rdfs:range xsd:string .
+
+pan:fsRoot a owl:DatatypeProperty ;
+    rdfs:label "filesystem root" ;
+    rdfs:comment "Absolute storage root backing this instance: the media root when managed, the derived root when referenced. Absolute, never relative." ;
+    rdfs:domain pan:Instance ;
+    rdfs:range xsd:string .
+
+pan:sourceFormat a owl:DatatypeProperty ;
+    rdfs:label "source format" ;
+    rdfs:comment "MIME type of managed source media, image/png in the managed mode. Do not list several; a managed store has one." ;
+    rdfs:domain pan:Instance ;
+    rdfs:range xsd:string .
+
+pan:instanceMode a owl:DatatypeProperty ;
+    rdfs:label "instance mode" ;
+    rdfs:comment "managed (media copied into the store, PNG only) or referenced (media indexed where it lives). One of the two words, nothing else." ;
+    rdfs:domain pan:Instance ;
+    rdfs:range xsd:string .
+
+pan:listenPort a owl:DatatypeProperty ;
+    rdfs:label "listen port" ;
+    rdfs:comment "TCP port the daemon listens on. A number, not a URL." ;
+    rdfs:domain pan:Instance ;
+    rdfs:range xsd:integer .
+
 pan:Enrichment a owl:Class ;
     rdfs:subClassOf git-lex:Thing ;
     rdfs:label "Enrichment" ;
@@ -389,6 +430,15 @@ pan:Photoset rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty git-lex:id ; owl:cardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty git-lex:createdDate ; owl:cardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty git-lex:description ; owl:maxCardinality 1 ] .
+
+pan:Instance rdfs:subClassOf
+    [ a owl:Restriction ; owl:onProperty git-lex:id ; owl:cardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:fsRoot       ; owl:cardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:instanceMode ; owl:cardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:listenPort   ; owl:cardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:primaryGraph ; owl:maxCardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:localGraph   ; owl:maxCardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:sourceFormat ; owl:maxCardinality 1 ] .
 
 pan:Enrichment rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty git-lex:id ; owl:cardinality 1 ] ,
