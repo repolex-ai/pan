@@ -8,7 +8,7 @@
 <https://repolex.ai/ontology/pan> a owl:Ontology ;
     rdfs:label "Pan media store ontology" ;
     rdfs:comment "Identity, location, timing and model-derived enrichment facts Pan records for stored media." ;
-    owl:versionInfo "0.4.2" .
+    owl:versionInfo "0.4.3" .
 
 pan:Store a owl:Class ;
     rdfs:subClassOf git-lex:Thing ;
@@ -40,6 +40,12 @@ pan:mediaPath a owl:DatatypeProperty ;
 pan:mediaType a owl:DatatypeProperty ;
     rdfs:label "media type" ;
     rdfs:comment "MIME type of the stored bytes, e.g. image/png." ;
+    rdfs:domain pan:Media ;
+    rdfs:range xsd:string .
+
+pan:sourceFile a owl:DatatypeProperty ;
+    rdfs:label "source file" ;
+    rdfs:comment "Path of the file this source was made from, relative to pan:mediaRoot; the source's own path when it arrived as PNG. Never an absolute path; never omitted." ;
     rdfs:domain pan:Media ;
     rdfs:range xsd:string .
 
@@ -405,6 +411,7 @@ pan:Media rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty git-lex:id ; owl:cardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:mediaPath  ; owl:cardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:mediaType  ; owl:cardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:sourceFile ; owl:cardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty git-lex:createdDate ; owl:cardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:readyDate    ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:width      ; owl:maxCardinality 1 ] ,
