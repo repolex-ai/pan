@@ -11,7 +11,9 @@
 //! - Identity is `pan:id`, the Thing's IRI, spelled pan: in the graph as in
 //!   the file (the universal id by owl:equivalentProperty; goodlux, 2026-09-17)
 //!   `https://repolex.ai/pan/Image/<id>`, assigned once, never content-derived.
-//! - Facts live in the DEFAULT graph. No graph names.
+//! - Every fact lives in ONE named graph, `config::PAN_GRAPH`, the same in
+//!   every store; record files on disk are N-Quads carrying that name
+//!   (goodlux, 2026-09-18: Pan standardizes on quads).
 //! - Ingest order: bytes on disk (with Pan's XMP written into them) → thumbnail
 //!   → ONE graph transaction. An object exists only after that commit.
 //! - Pan writes its own block AND the producer's copia block into the image
@@ -22,7 +24,7 @@
 
 use anyhow::{anyhow, Context, Result};
 pub use oxigraph::model::Term;
-use oxigraph::model::{GraphName, Literal, NamedNode, Quad};
+use oxigraph::model::{Literal, NamedNode, Quad};
 use oxigraph::sparql::SparqlEvaluator;
 pub use oxigraph::sparql::{QueryResults, QuerySolution};
 use oxigraph::store::Store;
@@ -66,7 +68,9 @@ pub fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     })
 }
 
-pub use config::{now_local, PanConfig, GIT_LEX_NS, PAN_MEDIA_NS, PAN_NS};
+pub use config::{
+    now_local, pan_graph, pan_graph_ref, PanConfig, GIT_LEX_NS, PAN_GRAPH, PAN_MEDIA_NS, PAN_NS,
+};
 pub use facts::Facts;
 pub use imageset::ImageSet;
 pub use layout::PanLayout;
@@ -867,7 +871,7 @@ impl Pan {
             indexes: Mutex::new(HashMap::new()),
         };
         pan.declare_store()?;
-        // The sets a person curated live in imagesets/*.xml; the graph is
+        // The sets a person curated live in imagesets/*.nq; the graph is
         // rebuilt from them on every open, so the files are the truth.
         let sets = pan.load_imagesets()?;
         if sets > 0 {
@@ -893,8 +897,8 @@ impl Pan {
             };
         let up = format!(
             "PREFIX pan: <{PAN_NS}>\n\
-             DELETE {{ ?v pan:item ?e . ?e ?p ?o }} WHERE {{ ?s pan:vectorData ?v . ?v pan:item ?e . ?e ?p ?o }} ;\n\
-             DELETE {{ ?s pan:vectorData ?v . ?v ?p ?o }} WHERE {{ ?s pan:vectorData ?v . ?v ?p ?o }}"
+             WITH <{PAN_GRAPH}> DELETE {{ ?v pan:item ?e . ?e ?p ?o }} WHERE {{ ?s pan:vectorData ?v . ?v pan:item ?e . ?e ?p ?o }} ;\n\
+             WITH <{PAN_GRAPH}> DELETE {{ ?s pan:vectorData ?v . ?v ?p ?o }} WHERE {{ ?s pan:vectorData ?v . ?v ?p ?o }}"
         );
         self.store
             .update(&up)
@@ -906,10 +910,8 @@ impl Pan {
         }
         if let Ok(kinds) = fs::read_dir(&self.layout.media_root) {
             for k in kinds.filter_map(|e| e.ok()) {
-                let v = k
-                    .path()
-                    .join(PanLayout::DATA_SUBDIR)
-                    .join(PanLayout::VECTORS_SUBDIR);
+                let kind = k.file_name().to_string_lossy().to_string();
+                let v = self.layout.stage_root(&kind, "embed");
                 if v.is_dir() {
                     fs::remove_dir_all(&v).with_context(|| format!("remove {}", v.display()))?;
                 }
@@ -945,7 +947,7 @@ impl Pan {
                 Some((&node).into()),
                 None,
                 None,
-                Some(GraphName::DefaultGraph.as_ref()),
+                Some(pan_graph_ref()),
             )
             .filter_map(|q| q.ok())
             .filter(|q| {
@@ -961,7 +963,7 @@ impl Pan {
                 node.clone(),
                 rdf_type(),
                 pan_iri("Store"),
-                GraphName::DefaultGraph,
+                pan_graph(),
             )
             .as_ref(),
         );
@@ -998,7 +1000,7 @@ impl Pan {
                     Some((&cand).into()),
                     Some(rdf_type().as_ref()),
                     None,
-                    Some(GraphName::DefaultGraph.as_ref()),
+                    Some(pan_graph_ref()),
                 )
                 .next()
                 .is_some();
@@ -1079,7 +1081,7 @@ impl Pan {
                 subject.clone(),
                 rdf_type(),
                 pan_iri(media_class(&media_type)),
-                GraphName::DefaultGraph,
+                pan_graph(),
             ),
             enrich::self_id_quad(&subject)?,
             self.quad(&subject, "mediaPath", &rel_path),
@@ -1134,13 +1136,13 @@ impl Pan {
                         subject.clone(),
                         pan_iri("thumbnail"),
                         tnode.clone(),
-                        GraphName::DefaultGraph,
+                        pan_graph(),
                     ));
                     quads.push(Quad::new(
                         tnode.clone(),
                         rdf_type(),
                         pan_iri("Thumbnail"),
-                        GraphName::DefaultGraph,
+                        pan_graph(),
                     ));
                     quads.push(enrich::self_id_quad(&tnode)?);
                     quads.push(self.quad(&tnode, "path", &rel));
@@ -1224,14 +1226,24 @@ impl Pan {
         })
     }
 
-    /// Insert quads as ONE transaction: all land or none do.
+    /// Insert quads as ONE transaction: all land or none do. Every quad
+    /// lands in Pan's graph whatever graph name it arrived with: there is
+    /// exactly one graph in a Pan store (goodlux, 2026-09-18).
     pub fn insert_quads(&self, quads: &[Quad]) -> Result<()> {
         let mut t = self
             .store
             .start_transaction()
             .context("start transaction")?;
         for q in quads {
-            t.insert(q.as_ref());
+            t.insert(
+                Quad::new(
+                    q.subject.clone(),
+                    q.predicate.clone(),
+                    q.object.clone(),
+                    pan_graph(),
+                )
+                .as_ref(),
+            );
         }
         t.commit().context("commit transaction")?;
         Ok(())
@@ -1267,7 +1279,7 @@ impl Pan {
             Some(subject.into()),
             None,
             None,
-            Some(GraphName::DefaultGraph.as_ref()),
+            Some(pan_graph_ref()),
         ) {
             let quad = quad.context("read facts")?;
             map.entry(quad.predicate.as_str().to_string())
@@ -1276,6 +1288,22 @@ impl Pan {
         }
         let mut out: Vec<_> = map.into_iter().collect();
         out.sort();
+        Ok(out)
+    }
+
+    /// Every value of one `pan:` field of an arbitrary node by its IRI.
+    pub fn node_values(&self, node_iri: &str, local: &str) -> Result<Vec<String>> {
+        let node =
+            NamedNode::new(node_iri).map_err(|e| anyhow!("invalid node IRI {node_iri}: {e}"))?;
+        let mut out = Vec::new();
+        for q in self.store.quads_for_pattern(
+            Some((&node).into()),
+            Some(pan_iri(local).as_ref()),
+            None,
+            Some(pan_graph_ref()),
+        ) {
+            out.push(term_str(&q.context("read node field")?.object));
+        }
         Ok(out)
     }
 
@@ -1289,7 +1317,7 @@ impl Pan {
                 Some((&node).into()),
                 Some(pan_iri(local).as_ref()),
                 None,
-                Some(GraphName::DefaultGraph.as_ref()),
+                Some(pan_graph_ref()),
             )
             .next();
         match first {
@@ -1458,7 +1486,7 @@ impl Pan {
                 Some((&subject).into()),
                 Some(pan_iri("readyDate").as_ref()),
                 None,
-                Some(GraphName::DefaultGraph.as_ref()),
+                Some(pan_graph_ref()),
             )
             .next()
             .is_some();
@@ -1547,43 +1575,61 @@ impl Pan {
             .unwrap_or_default())
     }
 
-    /// Record one model's output for an object as a data file beside the
-    /// media plus the graph statements that describe it, then refresh the
-    /// XMP so the image's own packet lists the new file. `kind` = data-file
-    /// directory (caption / sam3 / pose); `ref_local` = reference predicate.
-    /// The image links to the reference only; the reference links each record
-    /// with pan:item (goodlux, 2026-09-16).
+    /// Media-root-relative path of ANY file a stage writes for `id`: the
+    /// media kind, creation date and id come from the graph; the stage, Pan's
+    /// model name and the extension from the caller. The one place a stage
+    /// file's name is made (goodlux, 2026-09-18: `<source file name>.<stage>.<model name>.<ext>`).
+    pub fn enrichment_rel(
+        &self,
+        id: &str,
+        stage: &str,
+        model_name: &str,
+        ext: &str,
+    ) -> Result<String> {
+        let created = self.created_date_of(id)?;
+        let media_kind = self.media_kind_of(id)?;
+        Ok(PanLayout::enrichment_rel_path(
+            &media_kind,
+            stage,
+            &PanLayout::shard(&created),
+            &PanLayout::file_stem(&created, id),
+            model_name,
+            ext,
+        ))
+    }
+
+    /// Record one model's output for an object: the record file
+    /// (`<stem>.<stage>.<model name>.nq`) beside the picture's other files,
+    /// the same quads into the graph, then the XMP refreshed so the image's
+    /// own packet lists the new file. `stage` is one of the five stage
+    /// words; `ref_local` the reference predicate (`regionData`, …);
+    /// `model_name` Pan's name for the model. The image links to the
+    /// reference only; the reference links each record with pan:item
+    /// (goodlux, 2026-09-16). Returns the record file's relative path.
     pub fn write_enrichment(
         &self,
         id: &str,
-        kind: &str,
+        stage: &str,
         ref_local: &str,
-        model: &str,
+        model_name: &str,
         records: &[enrich::EnrichmentRecord],
-        variant: Option<&str>,
     ) -> Result<String> {
         let Some(subject) = self.subject_for(id)? else {
             return Err(anyhow!("id not found: {id}"));
         };
-        let created = self.created_date_of(id)?;
-        let shard = created.get(0..10).unwrap_or("0000-00-00").replace('-', "/");
-        let media_kind = self.media_kind_of(id)?;
-        let rel = PanLayout::enrichment_rel_path(&media_kind, kind, &shard, id, variant);
+        let rel = self.enrichment_rel(id, stage, model_name, PanLayout::RECORD_EXT)?;
         let abs = self.layout.abs(&rel);
         if let Some(parent) = abs.parent() {
             fs::create_dir_all(parent).context("create enrichment dir")?;
         }
         // pan:count only on the segmentation reference (pan:RegionData), the
-        // one file that holds many records; caption, vector and pose
+        // one file that holds many records; caption, vector, pose and depth
         // references carry none (goodlux, 2026-09-16).
         let count = (ref_local == "regionData").then_some(records.len());
-        // The reference comes first: its IRI is the subject the data file
-        // opens with and the node the records hang off.
-        let r = enrich::EnrichmentRef::new(model, &rel, count);
-        write_atomic(&abs, enrich::build_data_file(&r.iri(), records).as_bytes())
+        let r = enrich::EnrichmentRef::new(model_name, &rel, count);
+        let quads = enrich::run_quads(subject.as_str(), ref_local, &r, records)?;
+        write_atomic(&abs, enrich::build_record_file(&quads)?.as_bytes())
             .with_context(|| format!("write {}", abs.display()))?;
-        let mut quads = enrich::ref_quads(subject.as_str(), ref_local, &r)?;
-        quads.extend(enrich::record_quads(&r.iri(), records)?);
         if let Err(e) = self.insert_quads(&quads) {
             let _ = fs::remove_file(&abs);
             return Err(e);
@@ -1592,43 +1638,38 @@ impl Pan {
         Ok(rel)
     }
 
-    /// Record an embedding: vector into the index + `.npy` sidecar, the
-    /// Embedding record in its own data file beside the `.npy`, a vectorData
-    /// reference on the image, XMP refreshed.
+    /// Record an embedding: the vector into the index and its `.npy`, the
+    /// server's answer as `.json`, the Embedding record in its `.nq` beside
+    /// them, a vectorData reference on the image, XMP refreshed. All three
+    /// files are `<stem>.embed.<model name>.<ext>` under `enrichment/embed/`.
+    /// `model_name` is Pan's name for the embedder: it names the index, the
+    /// files and `pan:model` (goodlux, 2026-09-05: one index for Mac and
+    /// Salad vectors; 2026-09-18: the name comes from config).
     /// `details` is everything the server said besides the vector (its own
-    /// model id, precision, provider, …). Two things happen with it, per Rob
-    /// 2026-09-05: `precision` and `provider` become data on the Embedding
-    /// record (declared, pan.ttl 0.3.2), and the WHOLE of it is written
-    /// verbatim to `<vector>.json` beside the `.npy` — "save all the data".
-    /// `model` stays the functional label = the index name; the server's own
-    /// model id has no declared property yet and stays in the `.json` only.
-    ///
-    /// The record lives in `vectors/<index>/<id>.xml`, the same RDF/XML shape
-    /// caption, pose, sam3 and depth write (reference node, `pan:item`, the
-    /// record in full), so a rebuild from disk recovers its id, dim and
-    /// producedDate (issue #31). The reference's `pan:path` names that file;
-    /// the record's `pan:vectorPath` names the `.npy`.
+    /// model id, precision, provider, …): `precision` and `provider` become
+    /// data on the Embedding record (declared, pan.ttl 0.3.2), and the WHOLE
+    /// of it is written verbatim to the `.json` — "save all the data".
     pub fn write_embedding(
         &self,
         id: &str,
-        model: &str,
-        index_name: &str,
+        model_name: &str,
         vec: &[f32],
         details: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String> {
         let Some(subject) = self.subject_for(id)? else {
             return Err(anyhow!("id not found: {id}"));
         };
-        self.add_vector(id, index_name, vec)?;
+        self.add_vector(id, model_name, vec)?;
         self.flush()?;
-        let media_kind = self.media_kind_of(id)?;
-        let npy_rel = PanLayout::vector_rel_path(&media_kind, index_name, id);
+        let npy_rel = self.enrichment_rel(id, "embed", model_name, "npy")?;
         if !details.is_empty() {
-            let side = self.layout.abs(&npy_rel).with_extension("json");
+            let side = self
+                .layout
+                .abs(&self.enrichment_rel(id, "embed", model_name, "json")?);
             write_atomic(&side, serde_json::to_string_pretty(details)?.as_bytes())
                 .with_context(|| format!("write {}", side.display()))?;
         }
-        let mut rec = enrich::EnrichmentRecord::new(gen_pan_id(), "Embedding", model)
+        let mut rec = enrich::EnrichmentRecord::new(gen_pan_id(), "Embedding", model_name)
             .field("dim", vec.len().to_string())
             .field("vectorPath", &npy_rel);
         for key in ["precision", "provider"] {
@@ -1640,16 +1681,13 @@ impl Pan {
                 rec = rec.field(key, v);
             }
         }
-        let rel = PanLayout::vector_record_rel_path(&media_kind, index_name, id);
+        let rel = self.enrichment_rel(id, "embed", model_name, PanLayout::RECORD_EXT)?;
         let abs = self.layout.abs(&rel);
-        let r = enrich::EnrichmentRef::new(model, &rel, None);
-        write_atomic(
-            &abs,
-            enrich::build_data_file(&r.iri(), std::slice::from_ref(&rec)).as_bytes(),
-        )
-        .with_context(|| format!("write {}", abs.display()))?;
-        let mut quads = enrich::ref_quads(subject.as_str(), "vectorData", &r)?;
-        quads.extend(enrich::record_quads(&r.iri(), std::slice::from_ref(&rec))?);
+        let r = enrich::EnrichmentRef::new(model_name, &rel, None);
+        let quads =
+            enrich::run_quads(subject.as_str(), "vectorData", &r, std::slice::from_ref(&rec))?;
+        write_atomic(&abs, enrich::build_record_file(&quads)?.as_bytes())
+            .with_context(|| format!("write {}", abs.display()))?;
         if let Err(e) = self.insert_quads(&quads) {
             let _ = fs::remove_file(&abs);
             return Err(e);
@@ -1677,7 +1715,7 @@ impl Pan {
                     Some((&subject).into()),
                     Some(pan_iri(local).as_ref()),
                     None,
-                    Some(GraphName::DefaultGraph.as_ref()),
+                    Some(pan_graph_ref()),
                 )
                 .collect::<std::result::Result<_, _>>()
                 .with_context(|| format!("read {local}"))?;
@@ -1735,7 +1773,7 @@ impl Pan {
                     Some((&subject).into()),
                     Some(pan_iri(local).as_ref()),
                     None,
-                    Some(GraphName::DefaultGraph.as_ref()),
+                    Some(pan_graph_ref()),
                 )
                 .collect::<std::result::Result<_, _>>()
                 .with_context(|| format!("read {local}"))?;
@@ -1747,7 +1785,7 @@ impl Pan {
                     subject.clone(),
                     pan_iri(local),
                     lit.clone(),
-                    GraphName::DefaultGraph,
+                    pan_graph(),
                 )
                 .as_ref(),
             );
@@ -1783,7 +1821,7 @@ impl Pan {
                     Some((&subject).into()),
                     Some(pan_iri(local).as_ref()),
                     None,
-                    Some(GraphName::DefaultGraph.as_ref()),
+                    Some(pan_graph_ref()),
                 )
                 .collect::<std::result::Result<_, _>>()
                 .with_context(|| format!("read {local}"))?;
@@ -1795,7 +1833,7 @@ impl Pan {
         self.restamp(id)
     }
 
-    /// Delete an object: media, thumbnail, data files, vector sidecars +
+    /// Delete an object: media, thumbnail, record files, vector sidecars +
     /// index entries, and every statement about it or its records.
     pub fn delete(&self, id: &str) -> Result<()> {
         let Some(subject) = self.subject_for(id)? else {
@@ -1808,13 +1846,21 @@ impl Pan {
                 .find(|(p, _)| p == &format!("{PAN_NS}{local}"))
                 .and_then(|(_, v)| v.first().cloned())
         };
-        // Files: media, thumbnail, every referenced data file.
+        // Files: media, original, thumbnail, every record file, and every
+        // file a record names (the vector, the depth map, the overlay, a
+        // mask) plus the server's raw answer beside a record file.
         let mut rels: Vec<String> = Vec::new();
         rels.extend(pan_val("mediaPath"));
+        if let Some(src) = pan_val("sourceFile") {
+            if Some(&src) != pan_val("mediaPath").as_ref() {
+                rels.push(src);
+            }
+        }
         if let Some(t) = pan_val("thumbnail") {
             rels.extend(self.node_field(&t, "path")?);
         }
-        // Linked nodes (enrichment refs, records, thumbnail) — their statements go too.
+        // Linked nodes (enrichment refs, their records, the thumbnail) —
+        // their statements go too.
         let mut linked: Vec<NamedNode> = Vec::new();
         for (pred, values) in &facts {
             if !pred.starts_with(PAN_NS) {
@@ -1824,13 +1870,27 @@ impl Pan {
                 if v.starts_with(PAN_MEDIA_NS) {
                     if let Ok(n) = NamedNode::new(v.as_str()) {
                         if let Some(p) = self.node_field(v, "path")? {
+                            // The server's whole answer sits beside the
+                            // record with the same name and `.json`.
+                            let side = Path::new(&p).with_extension("json");
+                            rels.push(side.to_string_lossy().to_string());
                             rels.push(p);
+                        }
+                        for item in self.node_values(v, "item")? {
+                            for f in ["vectorPath", "depthMapPath", "overlayPath", "maskPath"] {
+                                rels.extend(self.node_field(&item, f)?);
+                            }
+                            if let Ok(rec) = NamedNode::new(item.as_str()) {
+                                linked.push(rec);
+                            }
                         }
                         linked.push(n);
                     }
                 }
             }
         }
+        rels.sort();
+        rels.dedup();
         for rel in &rels {
             let abs = self.layout.abs(rel);
             if abs.exists() {
@@ -1850,7 +1910,7 @@ impl Pan {
                     Some(s.into()),
                     None,
                     None,
-                    Some(GraphName::DefaultGraph.as_ref()),
+                    Some(pan_graph_ref()),
                 )
                 .collect::<std::result::Result<_, _>>()
                 .context("scan for delete")?;
@@ -1894,14 +1954,6 @@ impl Pan {
                     vi.dirty = true;
                 }
             }
-            let sidecar = self.layout.vector_sidecar_path(
-                &self.media_kind_of(id).unwrap_or_else(|_| "image".into()),
-                &name,
-                id,
-            );
-            if sidecar.exists() {
-                fs::remove_file(&sidecar).ok();
-            }
         }
         Ok(())
     }
@@ -1931,12 +1983,13 @@ impl Pan {
         if vi.id_to_key.contains_key(id) {
             return Ok(false);
         }
-        npy::write_f32_1d(
-            &self
-                .layout
-                .vector_sidecar_path(&self.media_kind_of(id)?, index_name, id),
-            vec,
-        )?;
+        let npy = self
+            .layout
+            .abs(&self.enrichment_rel(id, "embed", index_name, "npy")?);
+        if let Some(parent) = npy.parent() {
+            fs::create_dir_all(parent).context("create embed dir")?;
+        }
+        npy::write_f32_1d(&npy, vec)?;
         let key = vi.next_key;
         vi.next_key += 1;
         vi.id_to_key.insert(id.to_string(), key);
@@ -2090,9 +2143,15 @@ impl Pan {
     /// copia, pan.yml extras, rdf/rdfs/owl/xsd).
     pub fn query(&self, sparql: &str) -> Result<QueryResults<'_>> {
         let prologue = self.prefix_prologue();
-        SparqlEvaluator::new()
+        let mut prepared = SparqlEvaluator::new()
             .parse_query(&format!("{prologue}{sparql}"))
-            .map_err(|e| anyhow!("SPARQL error: {e}"))?
+            .map_err(|e| anyhow!("SPARQL error: {e}"))?;
+        // Every fact is in Pan's named graph. A query's default graph is the
+        // union of the named graphs, so a plain pattern finds the facts and
+        // `GRAPH <…> { … }` works too — the same for `pan query`, the
+        // /sparql route and every query pand issues itself.
+        prepared.dataset_mut().set_default_graph_as_union();
+        prepared
             .on_store(&self.store)
             .execute()
             .map_err(|e| anyhow!("SPARQL error: {e}"))
@@ -2160,7 +2219,7 @@ impl Pan {
                 Some((&node).into()),
                 None,
                 None,
-                Some(GraphName::DefaultGraph.as_ref()),
+                Some(pan_graph_ref()),
             ) {
                 let q = q.context("read node")?;
                 if let Some(l) = q.predicate.as_str().strip_prefix(PAN_NS) {
@@ -2285,7 +2344,7 @@ impl Pan {
             subject.clone(),
             pan_iri(local),
             Literal::new_simple_literal(value),
-            GraphName::DefaultGraph,
+            pan_graph(),
         )
     }
 }
@@ -2312,7 +2371,7 @@ mod declare_store_tests {
             node.clone(),
             NamedNode::new(format!("{GIT_LEX_NS}id")).unwrap(),
             node.clone(),
-            GraphName::DefaultGraph,
+            pan_graph(),
         );
         pan.store.insert(stale.as_ref()).unwrap();
 
@@ -2324,7 +2383,7 @@ mod declare_store_tests {
                 Some((&node).into()),
                 None,
                 None,
-                Some(GraphName::DefaultGraph.as_ref()),
+                Some(pan_graph_ref()),
             )
             .filter_map(|q| q.ok())
             .map(|q| q.predicate.as_str().to_string())

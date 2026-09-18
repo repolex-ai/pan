@@ -1,9 +1,11 @@
 //! The embed stage's write path (issue #31): one run lands the `.npy`, the
-//! server's answer as `.json`, and — like every other stage — an XML data
-//! file holding the vectorData reference and the Embedding record, so the
-//! record is rebuildable from disk. The record's precision and provider are
-//! the values the SERVER reported; `pan:model` stays the index name pand
-//! embeds with (goodlux, 2026-09-05: one index for Mac and Salad vectors).
+//! server's answer as `.json`, and — like every other stage — an N-Quads
+//! record file holding the vectorData reference and the Embedding record, so
+//! the record is rebuildable from disk. All three are
+//! `<stem>.embed.<model name>.<ext>` under `image/enrichment/embed/`. The
+//! record's precision and provider are the values the SERVER reported;
+//! `pan:model` is Pan's name for the embedder, which is also the index name
+//! (goodlux, 2026-09-05: one index for Mac and Salad vectors).
 
 use pan::Pan;
 
@@ -73,17 +75,25 @@ fn one_embed_run_lands_npy_json_record_file_graph_and_xmp() {
     let id = put.id.clone();
     let (vector, details) = split(FIXTURE);
 
+    let stem = put
+        .media_path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".png")
+        .to_string();
     let rel = store
-        .write_embedding(&id, INDEX, INDEX, &vector, &details)
+        .write_embedding(&id, INDEX, &vector, &details)
         .unwrap();
-    assert_eq!(
-        rel,
-        format!("image/data/vectors/{INDEX}/{id}.xml"),
-        "record file beside the vector"
+    assert!(
+        rel.starts_with("image/enrichment/embed/")
+            && rel.ends_with(&format!("/{stem}.embed.{INDEX}.nq")),
+        "record file beside the vector, named by the source file: {rel}"
     );
     let record_abs = store.layout.abs(&rel);
     assert!(record_abs.exists(), "record file written");
-    assert!(record_abs.with_extension("npy").exists(), ".npy beside it");
+    let npy_rel = rel.replace(".nq", ".npy");
+    assert!(store.layout.abs(&npy_rel).exists(), ".npy beside it");
     let side: serde_json::Value =
         serde_json::from_slice(&std::fs::read(record_abs.with_extension("json")).unwrap()).unwrap();
     assert_eq!(
@@ -92,33 +102,36 @@ fn one_embed_run_lands_npy_json_record_file_graph_and_xmp() {
     );
     assert_eq!(side["provider"], "salad");
 
-    // The data file has the declared shape: reference → pan:item → record.
+    // The record file has the declared shape: reference → pan:item → record,
+    // one quad per line, every line in Pan's graph.
     let text = std::fs::read_to_string(&record_abs).unwrap();
-    assert!(text.contains("<pan:item rdf:resource="), "{text}");
+    assert!(text.contains(&format!("<{}item> ", pan::PAN_NS)), "{text}");
     assert!(
-        text.contains(&format!("rdf:resource=\"{}Embedding\"", pan::PAN_NS)),
+        text.contains(&format!("<{}Embedding> ", pan::PAN_NS)),
         "record typed pan:Embedding: {text}"
     );
     assert!(
-        text.contains("<pan:precision>bf16-cuda</pan:precision>"),
+        text.contains(&format!("<{}precision> \"bf16-cuda\"", pan::PAN_NS)),
         "{text}"
     );
     assert!(
-        text.contains("<pan:provider>salad</pan:provider>"),
+        text.contains(&format!("<{}provider> \"salad\"", pan::PAN_NS)),
         "{text}"
     );
     assert!(
-        text.contains(&format!("<pan:model>{INDEX}</pan:model>")),
+        text.contains(&format!("<{}model> \"{INDEX}\"", pan::PAN_NS)),
         "{text}"
     );
-    assert!(text.contains("<pan:dim>8</pan:dim>"), "{text}");
+    assert!(text.contains(&format!("<{}dim> \"8\"", pan::PAN_NS)), "{text}");
     assert!(
-        text.contains(&format!(
-            "<pan:vectorPath>image/data/vectors/{INDEX}/{id}.npy</pan:vectorPath>"
-        )),
+        text.contains(&format!("<{}vectorPath> \"{npy_rel}\"", pan::PAN_NS)),
         "{text}"
     );
-    assert!(text.contains("<pan:producedDate>"), "{text}");
+    assert!(text.contains(&format!("<{}producedDate> ", pan::PAN_NS)), "{text}");
+    assert!(
+        text.lines().all(|l| l.ends_with(&format!("<{}> .", pan::PAN_GRAPH))),
+        "every line in Pan's graph: {text}"
+    );
     assert!(
         !text.contains("git-lex"),
         "the file speaks pan: only: {text}"
@@ -159,7 +172,7 @@ fn one_embed_run_lands_npy_json_record_file_graph_and_xmp() {
         details["provider"].as_str().unwrap(),
         "provider is what the server reported"
     );
-    assert_eq!(r[6], format!("image/data/vectors/{INDEX}/{id}.npy"));
+    assert_eq!(r[6], npy_rel);
     assert!(!r[7].is_empty());
 
     // The image's XMP carries the reference with the same path.
@@ -185,7 +198,7 @@ fn record_file_id_survives_a_reread_of_the_disk() {
     let put = store.put(&make_png(4, 4, 2), Some("image/png")).unwrap();
     let (vector, details) = split(FIXTURE);
     let rel = store
-        .write_embedding(&put.id, INDEX, INDEX, &vector, &details)
+        .write_embedding(&put.id, INDEX, &vector, &details)
         .unwrap();
     let text = std::fs::read_to_string(store.layout.abs(&rel)).unwrap();
     let q = format!(
@@ -193,12 +206,8 @@ fn record_file_id_survives_a_reread_of_the_disk() {
         put.iri
     );
     let rec = rows(&store, &q, &["rec"])[0][0].clone();
-    let bracket = pan::xmp::bracket_of_iri(&rec);
     assert!(
-        text.contains(&format!(
-            "<pan:id>{}</pan:id>",
-            bracket.replace('<', "&lt;").replace('>', "&gt;")
-        )),
-        "record id {bracket} is in the file: {text}"
+        text.contains(&format!("<{rec}> <{}id> <{rec}> ", pan::PAN_NS)),
+        "record id {rec} is in the file: {text}"
     );
 }

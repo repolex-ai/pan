@@ -26,6 +26,28 @@ pub const PAN_MEDIA_NS: &str = "https://repolex.ai/pan/";
 
 pub const COPIA_NS: &str = "https://repolex.ai/ontology/copia/";
 
+/// THE named graph every fact in a Pan store lives in (goodlux, 2026-09-18:
+/// Pan standardizes on quads, like every other oxigraph in the stack). One
+/// fixed name, the same in every store — a store is its own database, so
+/// the name does not have to tell stores apart, and a query never has to
+/// look a graph name up. The record files on disk (`.nq`) carry it in their
+/// fourth column; `Pan::query` reads the store with the default graph as the
+/// union of all named graphs, so `?s a pan:Image` and `GRAPH <…> { … }` both
+/// work. Nothing pand writes goes anywhere else.
+pub const PAN_GRAPH: &str = "https://repolex.ai/pan/graph/pan";
+
+/// [`PAN_GRAPH`] as an owned graph name, for building quads.
+pub fn pan_graph() -> oxigraph::model::GraphName {
+    oxigraph::model::GraphName::NamedNode(oxigraph::model::NamedNode::new_unchecked(PAN_GRAPH))
+}
+
+/// [`PAN_GRAPH`] as a borrowed graph name, for pattern lookups.
+pub fn pan_graph_ref() -> oxigraph::model::GraphNameRef<'static> {
+    oxigraph::model::GraphNameRef::NamedNode(oxigraph::model::NamedNodeRef::new_unchecked(
+        PAN_GRAPH,
+    ))
+}
+
 /// The base kit's namespace. Pan WRITES nothing under it (goodlux, 2026-09-17:
 /// every fact Pan records is spelled pan:, in the file and in the graph);
 /// it is here for the SPARQL prefix and to recognise a git-lex:id arriving

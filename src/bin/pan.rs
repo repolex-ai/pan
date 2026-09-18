@@ -14,7 +14,7 @@
 //!   pan imageset add    <pan/ImageSet/id> <pan/Image/id>
 //!   pan imageset remove <pan/ImageSet/id> <pan/Image/id>
 //!
-//! `<user-id>` names a store (a soul's genesis SHA or a bare store id);
+//! `<user-id>` names a store (its six-character id, e.g. 700c5b);
 //! absent = pand's configured default. No flags.
 
 use anyhow::{anyhow, Context, Result};

@@ -501,6 +501,10 @@ pub fn load_packet_statements(packet: &str, media_iri: &str) -> Result<Vec<oxigr
                 None => q,
             }
         })
+        // Into Pan's one named graph, like every fact pand writes.
+        .map(|q| {
+            oxigraph::model::Quad::new(q.subject, q.predicate, q.object, crate::config::pan_graph())
+        })
         .collect();
     Ok(quads)
 }

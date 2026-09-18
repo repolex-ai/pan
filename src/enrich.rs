@@ -1,8 +1,8 @@
 //! Enrichment records — the two-layer model (Rob, 2026-08-25).
 //!
 //! Bulk model output does not ride inside the image. Each enricher writes a
-//! DATA FILE beside the blob; the image's XMP carries one [`EnrichmentRef`]
-//! per file — model, path, item count. So:
+//! RECORD FILE beside the picture's other files; the image's XMP carries one
+//! [`EnrichmentRef`] per file — model, path, item count. So:
 //!
 //! - the image stays light and readable in any viewer, and
 //! - the image still knows, from its own bytes, exactly what exists for it and
@@ -10,30 +10,33 @@
 //!   Pool's masks silently unfindable: a missing file and a never-run detector
 //!   looked identical).
 //!
-//! A data file is plain RDF/XML — the same triples the graph holds, written
-//! standalone. It opens with the REFERENCE node (the same `<pan/Enrichment/id>`
-//! the image's XMP names) linking each record with `pan:item`, and every
-//! record inside is a first-class node with its own assigned id and its own
+//! A record file is N-Quads (goodlux, 2026-09-18): the very quads the graph
+//! holds for that run, one per line, every one in Pan's named graph
+//! (`config::PAN_GRAPH`). It carries the image → reference edge, the
+//! REFERENCE node (the same `<pan/Enrichment/id>` the image's XMP names)
+//! linking each record with `pan:item`, and every record in full, each a
+//! first-class node with its own assigned id and its own
 //! `https://repolex.ai/pan/<Class>/<id>` IRI. The image links only to the
 //! reference; records are reached through it (goodlux, 2026-09-16, option B
 //! of the record-link question). Loading a file into the graph is therefore
 //! just parsing it; there is no translation layer anywhere.
 
 use anyhow::{anyhow, Context, Result};
-use oxigraph::io::RdfFormat;
-use oxigraph::model::{GraphName, Literal, NamedNode, Quad, Term};
+use oxigraph::io::{RdfFormat, RdfParser, RdfSerializer};
+use oxigraph::model::{Literal, NamedNode, Quad};
 use std::path::Path;
 
-use crate::config::{now_local, PAN_MEDIA_NS, PAN_NS};
+use crate::config::{now_local, pan_graph, PAN_MEDIA_NS, PAN_NS};
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
-/// One enrichment record: a Region, Pose, Caption or Embedding.
+/// One enrichment record: a Region, Pose, Caption, Embedding or Depth.
 ///
 /// `class` is the CONCRETE ontology class (`Region`) — it names both the
-/// `rdf:type` and the `<Class>` segment of the record's IRI. `fields` are
-/// `pan:` local names in a stable order; the writer never invents a field, so
-/// what a producer supplies is exactly what lands.
+/// `rdf:type` and the `<Class>` segment of the record's IRI. `model` is
+/// Pan's name for the model that produced it (the config's `name:`).
+/// `fields` are `pan:` local names in a stable order; the writer never
+/// invents a field, so what a producer supplies is exactly what lands.
 #[derive(Debug, Clone)]
 pub struct EnrichmentRecord {
     pub id: String,
@@ -66,22 +69,23 @@ impl EnrichmentRecord {
         self
     }
 
-    /// This record's full angle-bracket IRI.
+    /// This record's full IRI.
     pub fn iri(&self) -> String {
         format!("{PAN_MEDIA_NS}{}/{}", self.class, self.id)
     }
 }
 
-/// A reference, written into the image's packet, to one enricher's data file.
+/// A reference, written into the image's packet, to one enricher's record file.
 #[derive(Debug, Clone)]
 pub struct EnrichmentRef {
     pub id: String,
+    /// Pan's name for the model (`pan:model`).
     pub model: String,
-    /// Path relative to the store's media root.
+    /// Path of the record file, relative to the store's media root.
     pub path: String,
     /// `pan:count` — how many regions the file holds. Only a regionData
     /// reference (typed pan:RegionData) carries it (goodlux, 2026-09-16);
-    /// caption, vector and pose references carry none.
+    /// caption, vector, pose and depth references carry none.
     pub count: Option<usize>,
     /// `pan:producedDate` — RFC3339, system local time.
     pub produced_date: String,
@@ -98,79 +102,17 @@ impl EnrichmentRef {
         }
     }
 
-    /// This reference's full IRI, `<pan/Enrichment/id>` — the subject the data
-    /// file opens with and the node the image's XMP names.
+    /// This reference's full IRI, `<pan/Enrichment/id>` — the node the
+    /// record file's `pan:item` lines hang off and the node the image's XMP
+    /// names.
     pub fn iri(&self) -> String {
         format!("{PAN_MEDIA_NS}Enrichment/{}", self.id)
     }
 }
 
-/// Escape text for XML character data / attribute values.
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-/// Author a standalone data file: the reference node linked to each record
-/// with `pan:item`, then each record described in full.
-///
-/// `ref_iri` is the reference's IRI (`<pan/Enrichment/id>`), the same node the
-/// image's XMP names — so a file and the store never disagree about how a
-/// record hangs off its image: image → reference → item.
-pub fn build_data_file(ref_iri: &str, records: &[EnrichmentRecord]) -> String {
-    let mut out = String::with_capacity(512 + records.len() * 256);
-    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    out.push_str("<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"\n");
-    out.push_str(&format!("         xmlns:pan=\"{PAN_NS}\">\n"));
-
-    // The reference, and the records its file holds.
-    out.push_str(&format!(
-        "  <rdf:Description rdf:about=\"{}\">\n",
-        esc(ref_iri)
-    ));
-    for r in records {
-        out.push_str(&format!(
-            "    <pan:item rdf:resource=\"{}\"/>\n",
-            esc(&r.iri())
-        ));
-    }
-    out.push_str("  </rdf:Description>\n");
-
-    // Each record, in full.
-    for r in records {
-        out.push_str(&format!(
-            "  <rdf:Description rdf:about=\"{}\">\n",
-            esc(&r.iri())
-        ));
-        out.push_str(&format!(
-            "    <rdf:type rdf:resource=\"{PAN_NS}{}\"/>\n",
-            esc(&r.class)
-        ));
-        out.push_str(&format!(
-            "    <pan:id>{}</pan:id>\n",
-            esc(&crate::xmp::bracket_of_iri(&r.iri()))
-        ));
-        if !r.model.is_empty() {
-            out.push_str(&format!("    <pan:model>{}</pan:model>\n", esc(&r.model)));
-        }
-        out.push_str(&format!(
-            "    <pan:producedDate>{}</pan:producedDate>\n",
-            esc(&r.produced_date)
-        ));
-        for (local, value) in &r.fields {
-            out.push_str(&format!("    <pan:{local}>{}</pan:{local}>\n", esc(value)));
-        }
-        out.push_str("  </rdf:Description>\n");
-    }
-
-    out.push_str("</rdf:RDF>\n");
-    out
-}
-
-/// The quads a data file's content contributes to the graph — produced from
-/// the SAME records the file is written from, so store and file cannot drift.
+/// The quads a record file's records contribute to the graph: the reference
+/// linking each record with `pan:item`, then each record in full. The file
+/// is written from these same quads, so store and file cannot drift.
 pub fn record_quads(ref_iri: &str, records: &[EnrichmentRecord]) -> Result<Vec<Quad>> {
     let reference =
         NamedNode::new(ref_iri).map_err(|e| anyhow!("bad reference IRI {ref_iri}: {e}"))?;
@@ -184,14 +126,14 @@ pub fn record_quads(ref_iri: &str, records: &[EnrichmentRecord]) -> Result<Vec<Q
             reference.clone(),
             link.clone(),
             subj.clone(),
-            GraphName::DefaultGraph,
+            pan_graph(),
         ));
         quads.push(Quad::new(
             subj.clone(),
             rdf_type.clone(),
             NamedNode::new(format!("{PAN_NS}{}", r.class))
                 .map_err(|e| anyhow!("bad class IRI: {e}"))?,
-            GraphName::DefaultGraph,
+            pan_graph(),
         ));
         quads.push(self_id_quad(&subj)?);
         if !r.model.is_empty() {
@@ -217,7 +159,7 @@ pub fn ref_quads(image_iri: &str, ref_local: &str, r: &EnrichmentRef) -> Result<
             NamedNode::new(format!("{PAN_NS}{ref_local}"))
                 .map_err(|e| anyhow!("bad ref predicate: {e}"))?,
             node.clone(),
-            GraphName::DefaultGraph,
+            pan_graph(),
         ),
         Quad::new(
             node.clone(),
@@ -234,7 +176,7 @@ pub fn ref_quads(image_iri: &str, ref_local: &str, r: &EnrichmentRef) -> Result<
                 }
             ))
             .expect("reference class IRI"),
-            GraphName::DefaultGraph,
+            pan_graph(),
         ),
         self_id_quad(&node)?,
         pan_quad(&node, "model", &r.model)?,
@@ -249,6 +191,21 @@ pub fn ref_quads(image_iri: &str, ref_local: &str, r: &EnrichmentRef) -> Result<
     Ok(quads)
 }
 
+/// Everything one stage run says, in the order the file holds it: the image
+/// → reference edge and the reference's own facts, then the reference →
+/// item links and the records. This is what goes into the graph AND what is
+/// written to the record file.
+pub fn run_quads(
+    image_iri: &str,
+    ref_local: &str,
+    r: &EnrichmentRef,
+    records: &[EnrichmentRecord],
+) -> Result<Vec<Quad>> {
+    let mut quads = ref_quads(image_iri, ref_local, r)?;
+    quads.extend(record_quads(&r.iri(), records)?);
+    Ok(quads)
+}
+
 /// `<node> pan:id <node>` — the identity, an IRI pointing at the Thing
 /// itself. Spelled pan: in the graph exactly as in the file (goodlux,
 /// 2026-09-17: every fact Pan writes is pan:); pan:id is the universal id by
@@ -259,7 +216,7 @@ pub fn self_id_quad(node: &NamedNode) -> Result<Quad> {
         node.clone(),
         NamedNode::new(format!("{PAN_NS}id")).map_err(|e| anyhow!("pan:id IRI: {e}"))?,
         node.clone(),
-        GraphName::DefaultGraph,
+        pan_graph(),
     ))
 }
 
@@ -269,29 +226,28 @@ fn pan_quad(subject: &NamedNode, local: &str, value: &str) -> Result<Quad> {
         NamedNode::new(format!("{PAN_NS}{local}"))
             .map_err(|e| anyhow!("bad predicate {local}: {e}"))?,
         Literal::new_simple_literal(value),
-        GraphName::DefaultGraph,
+        pan_graph(),
     ))
 }
 
-/// Read a data file back into triples — the proof that a file IS the graph
+/// Author a record file: the given quads as N-Quads, one per line, in the
+/// order given, every line ending in Pan's graph name.
+pub fn build_record_file(quads: &[Quad]) -> Result<String> {
+    let mut w = RdfSerializer::from_format(RdfFormat::NQuads).for_writer(Vec::new());
+    for q in quads {
+        w.serialize_quad(q.as_ref()).context("serialize quad")?;
+    }
+    let bytes = w.finish().context("finish record file")?;
+    String::from_utf8(bytes).context("record file is not UTF-8")
+}
+
+/// Read a record file back into quads — the proof that a file IS the graph
 /// content, not a private format needing a translator.
-pub fn read_data_file(path: &Path) -> Result<Vec<(String, String, Term)>> {
-    let raw = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let store = oxigraph::store::Store::new().context("scratch store")?;
-    store
-        .load_from_reader(RdfFormat::RdfXml, raw.as_bytes())
-        .with_context(|| format!("parse {}", path.display()))?;
+pub fn read_record_file(path: &Path) -> Result<Vec<Quad>> {
+    let raw = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let mut out = Vec::new();
-    for q in store.iter() {
-        let q = q.context("read parsed data file")?;
-        out.push((
-            q.subject
-                .to_string()
-                .trim_matches(|c| c == '<' || c == '>')
-                .to_string(),
-            q.predicate.as_str().to_string(),
-            q.object,
-        ));
+    for q in RdfParser::from_format(RdfFormat::NQuads).for_slice(&raw) {
+        out.push(q.with_context(|| format!("parse {}", path.display()))?);
     }
     Ok(out)
 }
@@ -299,6 +255,8 @@ pub fn read_data_file(path: &Path) -> Result<Vec<(String, String, Term)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::PAN_GRAPH;
+    use oxigraph::model::{GraphName, Term};
 
     fn sample() -> Vec<EnrichmentRecord> {
         vec![EnrichmentRecord::new("x7q2mf", "Region", "sam3")
@@ -310,57 +268,64 @@ mod tests {
     }
 
     #[test]
-    fn data_file_round_trips_through_a_real_rdf_parser() {
-        let reference = "https://repolex.ai/pan/Enrichment/r7k2p9x4";
-        let xml = build_data_file(reference, &sample());
+    fn a_record_file_round_trips_through_the_nquads_parser_into_pan_graph() {
+        let image = "https://repolex.ai/pan/Image/abcdefgh";
+        let r = EnrichmentRef::new(
+            "sam3",
+            "image/enrichment/segment/2026/09/17/20260917-042527-abcdefgh.segment.sam3.nq",
+            Some(1),
+        );
+        let quads = run_quads(image, "regionData", &r, &sample()).unwrap();
+        let text = build_record_file(&quads).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("regions.xml");
-        std::fs::write(&p, &xml).unwrap();
+        let p = dir.path().join("regions.nq");
+        std::fs::write(&p, &text).unwrap();
 
-        let triples = read_data_file(&p).unwrap();
-        let region_iri = "https://repolex.ai/pan/Region/x7q2mf";
-
+        let back = read_record_file(&p).unwrap();
+        assert_eq!(back, quads, "file and graph are the same quads, in order");
         assert!(
-            triples.iter().any(|(s, p, o)| s == reference
-                && p == &format!("{PAN_NS}item")
-                && matches!(o, Term::NamedNode(n) if n.as_str() == region_iri)),
+            back.iter()
+                .all(|q| q.graph_name == GraphName::NamedNode(NamedNode::new(PAN_GRAPH).unwrap())),
+            "every line is in Pan's graph"
+        );
+        let region_iri = "https://repolex.ai/pan/Region/x7q2mf";
+        assert!(
+            back.iter().any(|q| q.subject.to_string() == format!("<{}>", r.iri())
+                && q.predicate.as_str() == format!("{PAN_NS}item")
+                && matches!(&q.object, Term::NamedNode(n) if n.as_str() == region_iri)),
             "the reference links to the region by IRI with pan:item"
         );
         assert!(
-            triples.iter().any(|(s, p, o)| s == region_iri
-                && p == &format!("{PAN_NS}descriptor")
-                && o.to_string().contains("person")),
+            back.iter().any(|q| q.subject.to_string() == format!("<{region_iri}>")
+                && q.predicate.as_str() == format!("{PAN_NS}descriptor")
+                && q.object.to_string().contains("person")),
             "region carries its descriptor"
+        );
+        assert!(
+            text.lines().all(|l| l.ends_with(&format!("<{PAN_GRAPH}> ."))),
+            "one quad per line, graph name last: {text}"
         );
     }
 
     #[test]
     fn empty_fields_never_become_empty_facts() {
         // maskPath was supplied empty: it must be ABSENT, not "".
-        let xml = build_data_file("https://repolex.ai/pan/Enrichment/a", &sample());
-        assert!(!xml.contains("maskPath"), "empty field is omitted entirely");
-    }
-
-    #[test]
-    fn file_and_graph_agree() {
-        // The same records produce the same statements on both paths.
-        let reference = "https://repolex.ai/pan/Enrichment/r7k2p9x4";
-        let recs = sample();
-        let quads = record_quads(reference, &recs).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("r.xml");
-        std::fs::write(&p, build_data_file(reference, &recs)).unwrap();
-        let from_file = read_data_file(&p).unwrap();
-        assert_eq!(
-            quads.len(),
-            from_file.len(),
-            "data file and graph quads carry the same statement count"
+        let quads = record_quads("https://repolex.ai/pan/Enrichment/a", &sample()).unwrap();
+        assert!(
+            !quads
+                .iter()
+                .any(|q| q.predicate.as_str().ends_with("maskPath")),
+            "empty field is omitted entirely"
         );
     }
 
     #[test]
     fn reference_quads_name_model_path_and_count() {
-        let r = EnrichmentRef::new("sam3", "sam3/2026/08/17/k7m2p9x4.xml", Some(15));
+        let r = EnrichmentRef::new(
+            "sam3",
+            "image/enrichment/segment/2026/08/17/x.segment.sam3.nq",
+            Some(15),
+        );
         let quads = ref_quads("https://repolex.ai/pan/Image/k7m2p9x4", "regionData", &r).unwrap();
         let has = |local: &str, val: &str| {
             quads.iter().any(|q| {
@@ -368,7 +333,7 @@ mod tests {
                     && q.object.to_string().contains(val)
             })
         };
-        assert!(has("path", "sam3/2026/08/17/k7m2p9x4.xml"));
+        assert!(has("path", "x.segment.sam3.nq"));
         assert!(has("count", "15"));
         assert!(has("model", "sam3"));
         assert!(
@@ -378,13 +343,14 @@ mod tests {
                     && q.object.to_string().contains("RegionData")),
             "a regionData reference is typed pan:RegionData: {quads:?}"
         );
+        assert!(quads.iter().all(|q| q.graph_name == pan_graph()));
     }
 
     /// A pose file is counted by reading it; its reference is a plain
     /// Enrichment with no count (goodlux, 2026-09-16).
     #[test]
     fn pose_reference_is_plain_and_carries_no_count() {
-        let r = EnrichmentRef::new("rtmw-x-l", "image/pose/2026/09/16/abc.xml", Some(2));
+        let r = EnrichmentRef::new("rtmw-x-l", "image/enrichment/pose/2026/09/16/abc.pose.rtmw-x-l.nq", Some(2));
         let quads = ref_quads("https://repolex.ai/pan/Image/abcdefgh", "poseData", &r).unwrap();
         assert!(
             !quads
@@ -400,11 +366,11 @@ mod tests {
     }
 
     /// A caption or vector reference names one file holding one answer;
-    /// pan:count is written only for region and pose references
-    /// (goodlux, 2026-09-16), so it must be absent here.
+    /// pan:count is written only for region references (goodlux,
+    /// 2026-09-16), so it must be absent here.
     #[test]
     fn caption_reference_carries_no_count() {
-        let r = EnrichmentRef::new("qwen/qwen3.8-27b", "image/caption/2026/09/16/abc.xml", None);
+        let r = EnrichmentRef::new("qwen3-8-27b", "image/enrichment/caption/2026/09/16/abc.caption.qwen3-8-27b.nq", None);
         let quads = ref_quads("https://repolex.ai/pan/Image/abcdefgh", "captionData", &r).unwrap();
         assert!(
             !quads

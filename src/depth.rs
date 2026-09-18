@@ -9,10 +9,11 @@
 //! depth, so after normalization 255 is the nearest point and 0 the farthest
 //! (checked on a real image, 2026-09-17).
 //!
-//! On disk, beside the record file the stage engine writes:
-//!   image/data/depth/YYYY/MM/DD/<id>.<model>.png   the map
-//!   image/data/depth/YYYY/MM/DD/<id>.<model>.json  everything else the node said
-//!   image/data/depth/YYYY/MM/DD/<id>.xml           the reference + Depth record
+//! On disk, under `image/enrichment/depth/YYYY/MM/DD/`, three files named
+//! `<source file name>.depth.<model name>.<ext>` (goodlux, 2026-09-18):
+//!   .png  the map
+//!   .json everything else the node said
+//!   .nq   the reference + Depth record
 //!
 //! The record keeps min and max on purpose: the map is normalized per image,
 //! so without its range two images' maps cannot be compared.
@@ -21,10 +22,9 @@ use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 
 use crate::enrich::EnrichmentRecord;
-use crate::layout::PanLayout;
 use crate::{gen_pan_id, write_atomic, Pan};
 
-/// Config key and data-file directory of the stage.
+/// Config key, folder and file-name word of the stage.
 pub const STAGE: &str = "depth";
 
 // ---- vocabulary ------------------------------------------------------------
@@ -110,11 +110,13 @@ fn dec(v: f64) -> String {
 }
 
 impl Pan {
-    /// Record one depth run for an image: the map PNG and the node's sidecar
-    /// under `image/data/depth/`, one Depth record hung off a fresh reference,
-    /// graph and XMP refreshed. Returns the record file's media-root-relative
-    /// path. An answer with no map is refused here so the image stays pending.
-    pub fn write_depth(&self, id: &str, model: &str, answer: &DepthAnswer) -> Result<String> {
+    /// Record one depth run for an image: the map PNG and the node's answer
+    /// under `image/enrichment/depth/`, one Depth record hung off a fresh
+    /// reference, graph and XMP refreshed. `model_name` is Pan's name for
+    /// the model (the config's `name:`). Returns the record file's
+    /// media-root-relative path. An answer with no map is refused here so
+    /// the image stays pending.
+    pub fn write_depth(&self, id: &str, model_name: &str, answer: &DepthAnswer) -> Result<String> {
         if answer.is_empty() {
             return Err(anyhow!("depth answer carries no map"));
         }
@@ -124,23 +126,22 @@ impl Pan {
             ));
         };
         let png = answer.map_png()?;
-        let created = self.created_date_of(id)?;
-        let shard = created.get(0..10).unwrap_or("0000-00-00").replace('-', "/");
-        let media_kind = self.media_kind_of(id)?;
-        let map_rel = PanLayout::overlay_rel_path(&media_kind, STAGE, &shard, id, model);
+        let map_rel = self.enrichment_rel(id, STAGE, model_name, "png")?;
         let map_abs = self.layout.abs(&map_rel);
         if let Some(p) = map_abs.parent() {
             std::fs::create_dir_all(p).context("create depth dir")?;
         }
         write_atomic(&map_abs, &png).with_context(|| format!("write {}", map_abs.display()))?;
-        let side = map_abs.with_extension("json");
+        let side = self
+            .layout
+            .abs(&self.enrichment_rel(id, STAGE, model_name, "json")?);
         write_atomic(
             &side,
             serde_json::to_string_pretty(&answer.sidecar(&map_rel))?.as_bytes(),
         )
         .with_context(|| format!("write {}", side.display()))?;
 
-        let mut rec = EnrichmentRecord::new(gen_pan_id(), CLASS, model)
+        let mut rec = EnrichmentRecord::new(gen_pan_id(), CLASS, model_name)
             .field(F_MAP_PATH, &map_rel)
             .field(F_MIN, dec(min))
             .field(F_MAX, dec(max));
@@ -156,14 +157,7 @@ impl Pan {
         if let Some(p) = answer.provider.as_deref().filter(|s| !s.trim().is_empty()) {
             rec = rec.field("provider", p);
         }
-        self.write_enrichment(
-            id,
-            STAGE,
-            REF_LOCAL,
-            model,
-            std::slice::from_ref(&rec),
-            None,
-        )
+        self.write_enrichment(id, STAGE, REF_LOCAL, model_name, std::slice::from_ref(&rec))
     }
 }
 
@@ -202,9 +196,9 @@ mod tests {
     #[test]
     fn sidecar_keeps_everything_but_the_bytes() {
         let a: DepthAnswer = serde_json::from_str(FIXTURE).unwrap();
-        let s = a.sidecar("image/data/depth/2026/09/17/x.m.png");
+        let s = a.sidecar("image/enrichment/depth/2026/09/17/x.depth.m.png");
         assert!(s.get("depth_png_b64").is_none());
-        assert_eq!(s["depth_png"], "image/data/depth/2026/09/17/x.m.png");
+        assert_eq!(s["depth_png"], "image/enrichment/depth/2026/09/17/x.depth.m.png");
         assert_eq!(s["provider"], "salad");
         assert_eq!(s["min"], -1.2637);
     }

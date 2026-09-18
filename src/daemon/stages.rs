@@ -8,19 +8,23 @@
 //! "These 500 images have no caption, cycle captioning" is literally one
 //! stage's query.
 //!
-//! Stages (config key → what it records):
-//!   embed   `/see_embed`  → pan:Embedding (+ vector index) AND, when the
-//!                           endpoint config names a `caption_model`, a
-//!                           pan:Caption from the same image load
-//!   caption `/see`        → pan:Caption only (a second captioning model)
-//!   pose    `/see_pose`   → one pan:Pose per detected person + skeleton overlay
-//!   sam3    `/percept/segment` → pan:Region per grounded prompt. The prompts
-//!                           are the caption's OBJECTS line (the segmentable
-//!                           nouns the caption model listed), so this stage
-//!                           waits for a caption. The whole server answer is
-//!                           kept as a .json beside the record.
-//!   depth   `/percept/depth` → one pan:Depth per image: the map PNG and the
-//!                           node's sidecar beside the record (issue #24).
+//! Stages (config key = folder = the word in every file name → what it records):
+//!   caption `/percept/vlm`     → pan:Caption (the model's whole answer) and
+//!                                the caption fields on the image
+//!   segment `/percept/segment` → pan:Region per grounded prompt. The prompts
+//!                                are the image's scene objects (the nouns the
+//!                                caption model listed), so this stage waits
+//!                                for a caption. The whole server answer is
+//!                                kept as a .json beside the record.
+//!   pose    `/percept/pose`    → one pan:Pose per detected person + skeleton overlay
+//!   depth   `/percept/depth`   → one pan:Depth per image: the map PNG and the
+//!                                node's answer beside the record (issue #24)
+//!   embed   `/percept/embed`   → pan:Embedding (+ vector index), the .npy and
+//!                                the server's answer beside the record
+//! Every file is `<source file name>.<stage>.<model name>.<ext>` under
+//! `image/enrichment/<stage>/YYYY/MM/DD/`; `<model name>` is the config's
+//! `name:` for the stage's model and is what `pan:model` says on every
+//! record (goodlux, 2026-09-18).
 
 use anyhow::{anyhow, Context, Result};
 use std::sync::Arc;
@@ -35,7 +39,7 @@ use crate::{gen_pan_id, PendingItem};
 pub const STAGE_EMBED: &str = "embed";
 pub const STAGE_CAPTION: &str = "caption";
 pub const STAGE_POSE: &str = "pose";
-pub const STAGE_SAM3: &str = "sam3";
+pub const STAGE_SEGMENT: &str = "segment";
 pub const STAGE_DEPTH: &str = crate::depth::STAGE;
 
 /// Which graph link a stage's completion is read from: the data REFERENCE
@@ -49,7 +53,7 @@ pub fn link_for(stage: &str) -> Option<&'static str> {
         STAGE_EMBED => Some("vectorData"),
         STAGE_CAPTION => Some("captionData"),
         STAGE_POSE => Some("poseData"),
-        STAGE_SAM3 => Some("regionData"),
+        STAGE_SEGMENT => Some("regionData"),
         STAGE_DEPTH => Some(crate::depth::REF_LOCAL),
         _ => None,
     }
@@ -68,7 +72,7 @@ pub async fn run(d: Arc<Daemon>) {
         STAGE_EMBED,
         STAGE_CAPTION,
         STAGE_POSE,
-        STAGE_SAM3,
+        STAGE_SEGMENT,
         STAGE_DEPTH,
     ] {
         if !d.cfg.models.get(stage).map(|m| m.enabled).unwrap_or(false) {
@@ -116,7 +120,7 @@ pub async fn mark_ready_pass(d: Arc<Daemon>) -> usize {
     let required: Vec<(String, String)> = d
         .cfg
         .active_models()
-        .filter_map(|(stage, ep)| link_for(stage).map(|l| (l.to_string(), ep.model.clone())))
+        .filter_map(|(stage, ep)| link_for(stage).map(|l| (l.to_string(), ep.name.clone())))
         .collect();
     for store in d.stores.clone() {
         let s = store.clone();
@@ -154,7 +158,7 @@ pub async fn run_pass(d: Arc<Daemon>) -> usize {
             STAGE_EMBED,
             STAGE_CAPTION,
             STAGE_POSE,
-            STAGE_SAM3,
+            STAGE_SEGMENT,
             STAGE_DEPTH,
         ] {
             if !d.cfg.models.get(stage).map(|m| m.enabled).unwrap_or(false) {
@@ -225,10 +229,10 @@ async fn run_stage(d: Arc<Daemon>, store: Arc<StoreHandle>, stage: &'static str)
     // behind them; then take the first `batch` that are not holding.
     let pending: Vec<PendingItem> = {
         let s = store.clone();
-        let model = ep.model.clone();
+        let name = ep.name.clone();
         let since = d.cfg.backfill_since.clone();
         tokio::task::spawn_blocking(move || {
-            s.pan.pending_for(link, &model, batch * 4, since.as_deref())
+            s.pan.pending_for(link, &name, batch * 4, since.as_deref())
         })
         .await??
     };
@@ -291,7 +295,7 @@ async fn run_stage(d: Arc<Daemon>, store: Arc<StoreHandle>, stage: &'static str)
                 d.clear_attempt(&store.entry.id, &item.id, stage);
                 d.funnels[stage].on_success();
                 log_call("recorded", None);
-                tracing::info!(store = %store.entry.id, id = %item.id, stage, model = %ep.model, via = target.via, window = d.funnels[stage].window(), "recorded");
+                tracing::info!(store = %store.entry.id, id = %item.id, stage, model = %ep.name, via = target.via, window = d.funnels[stage].window(), "recorded");
             }
             Err(e) => {
                 if let Some(CallError::Busy(m)) = e.downcast_ref::<CallError>() {
@@ -389,16 +393,17 @@ async fn run_one(
             let r = d.iris.embed(t, &bytes, media_type, &packet, meter).await?;
             let s = store.clone();
             let id = item.id.clone();
-            let model = ep.model.clone();
+            let name = ep.name.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
-                // One index per embedding model: the model name IS the index
-                // name, so a second embedder never lands in the first one's
-                // space and search defaults to whatever pand embeds with.
-                // Everything the server said besides the vector rides along:
-                // its HF model id, precision, provider … (m3rc's Salad answers
-                // label themselves). precision/provider land on the record.
+                // One index per embedding model: Pan's name for the model IS
+                // the index name, so a second embedder never lands in the
+                // first one's space and search defaults to whatever pand
+                // embeds with. Everything the server said besides the vector
+                // rides along: its HF model id, precision, provider … (m3rc's
+                // Salad answers label themselves). precision/provider land on
+                // the record; the whole answer lands in the .json.
                 s.pan
-                    .write_embedding(&id, &model, &model, &r.vector, &r.extra)
+                    .write_embedding(&id, &name, &r.vector, &r.extra)
                     .map(|_| ())
             })
             .await??;
@@ -406,8 +411,9 @@ async fn run_one(
         STAGE_CAPTION => {
             // `/percept/vlm` (m3rc, 2026-09-05): image + prompt → text. The
             // prompt is config and required — Pan supplies it, the door never
-            // does (Rob, 2026-09-05); the model recorded is the one the SERVER
-            // names in its answer, falling back to config only if it is silent.
+            // does (Rob, 2026-09-05). The model recorded is Pan's name for it
+            // from config (goodlux, 2026-09-18); what the server calls itself
+            // stays in its answer.
             let Some(prompt) = ep.prompt.as_deref().filter(|p| !p.trim().is_empty()) else {
                 return Err(CallError::Terminal(format!(
                     "caption stage {} has no `prompt` in config; nothing was sent",
@@ -456,14 +462,10 @@ async fn run_one(
             })?;
             let s = store.clone();
             let id = item.id.clone();
-            let model = r
-                .model
-                .clone()
-                .filter(|m| !m.trim().is_empty())
-                .unwrap_or_else(|| ep.model.clone());
+            let name = ep.name.clone();
             let text = r.text.clone();
             tokio::task::spawn_blocking(move || {
-                write_perception(&s, &id, &model, &text, &perception)
+                write_perception(&s, &id, &name, &text, &perception)
             })
             .await??;
         }
@@ -478,10 +480,10 @@ async fn run_one(
                 // forever; the count says what was found.
                 let s = store.clone();
                 let id = item.id.clone();
-                let model = ep.model.clone();
+                let name = ep.name.clone();
                 tokio::task::spawn_blocking(move || {
                     s.pan
-                        .write_enrichment(&id, "pose", "poseData", &model, &[], None)
+                        .write_enrichment(&id, STAGE_POSE, "poseData", &name, &[])
                         .map(|_| ())
                 })
                 .await??;
@@ -490,26 +492,11 @@ async fn run_one(
             let overlay = r.skeleton_png()?;
             let s = store.clone();
             let id = item.id.clone();
-            let model = ep.model.clone();
-            let media_type_owned = media_type.to_string();
+            let name = ep.name.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
                 let mut overlay_rel: Option<String> = None;
                 if let Some(png) = overlay {
-                    let created = s
-                        .pan
-                        .facts_for(&id)?
-                        .iter()
-                        .find(|(p, _)| p == &format!("{}createdDate", crate::PAN_NS))
-                        .and_then(|(_, v)| v.first().cloned())
-                        .unwrap_or_default();
-                    let shard = created.get(0..10).unwrap_or("0000-00-00").replace('-', "/");
-                    let rel = crate::layout::PanLayout::overlay_rel_path(
-                        crate::layout::PanLayout::media_kind(&media_type_owned),
-                        "pose",
-                        &shard,
-                        &id,
-                        &model,
-                    );
+                    let rel = s.pan.enrichment_rel(&id, STAGE_POSE, &name, "png")?;
                     let abs = s.pan.layout.abs(&rel);
                     if let Some(p) = abs.parent() {
                         std::fs::create_dir_all(p)?;
@@ -521,7 +508,7 @@ async fn run_one(
                     .keypoints
                     .iter()
                     .map(|person| {
-                        let mut rec = EnrichmentRecord::new(gen_pan_id(), "Pose", &model)
+                        let mut rec = EnrichmentRecord::new(gen_pan_id(), "Pose", &name)
                             .field("keypoints", iris::keypoints_literal(person));
                         if let Some(o) = &overlay_rel {
                             rec = rec.field("overlayPath", o);
@@ -530,12 +517,12 @@ async fn run_one(
                     })
                     .collect();
                 s.pan
-                    .write_enrichment(&id, "pose", "poseData", &model, &records, None)?;
+                    .write_enrichment(&id, STAGE_POSE, "poseData", &name, &records)?;
                 Ok(())
             })
             .await??;
         }
-        STAGE_SAM3 => {
+        STAGE_SEGMENT => {
             // Prompts are the image's pan:sceneObjects. pending_for only
             // hands over images that have them, so an empty list here means
             // the caption named nothing segmentable: record a zero-region
@@ -543,11 +530,11 @@ async fn run_one(
             let prompts = store.pan.scene_objects_of(&item.id)?;
             let s = store.clone();
             let id = item.id.clone();
-            let model = ep.model.clone();
+            let name = ep.name.clone();
             if prompts.is_empty() {
                 tokio::task::spawn_blocking(move || {
                     s.pan
-                        .write_enrichment(&id, "sam3", "regionData", &model, &[], None)
+                        .write_enrichment(&id, STAGE_SEGMENT, "regionData", &name, &[])
                         .map(|_| ())
                 })
                 .await??;
@@ -564,7 +551,7 @@ async fn run_one(
                 let records: Vec<EnrichmentRecord> = regions
                     .iter()
                     .map(|r| {
-                        let mut rec = EnrichmentRecord::new(gen_pan_id(), "Region", &model)
+                        let mut rec = EnrichmentRecord::new(gen_pan_id(), "Region", &name)
                             .field("descriptor", &r.prompt)
                             .field("score", format!("{:.4}", r.score));
                         if r.bbox.len() == 4 {
@@ -581,11 +568,13 @@ async fn run_one(
                         rec
                     })
                     .collect();
-                let rel =
-                    s.pan
-                        .write_enrichment(&id, "sam3", "regionData", &model, &records, None)?;
+                s.pan
+                    .write_enrichment(&id, STAGE_SEGMENT, "regionData", &name, &records)?;
                 // Everything the server said, verbatim, beside the record.
-                let side = s.pan.layout.abs(&rel).with_extension("json");
+                let side = s
+                    .pan
+                    .layout
+                    .abs(&s.pan.enrichment_rel(&id, STAGE_SEGMENT, &name, "json")?);
                 crate::write_atomic(&side, serde_json::to_string_pretty(&raw)?.as_bytes())?;
                 Ok(())
             })
@@ -606,14 +595,14 @@ async fn run_one(
             }
             if let Some(m) = answer.model.as_deref() {
                 if m != ep.model {
-                    tracing::warn!(configured = %ep.model, served = %m, "depth: the node names a different model than config; recording the configured name");
+                    tracing::warn!(configured = %ep.model, served = %m, "depth: the node names a different model than config; the record carries Pan's name for it");
                 }
             }
             let s = store.clone();
             let id = item.id.clone();
-            let model = ep.model.clone();
+            let name = ep.name.clone();
             tokio::task::spawn_blocking(move || {
-                s.pan.write_depth(&id, &model, &answer).map(|_| ())
+                s.pan.write_depth(&id, &name, &answer).map(|_| ())
             })
             .await??;
         }
@@ -627,18 +616,17 @@ async fn run_one(
 fn write_perception(
     s: &StoreHandle,
     id: &str,
-    model: &str,
+    model_name: &str,
     raw: &str,
     p: &crate::Perception,
 ) -> Result<()> {
-    let rec = EnrichmentRecord::new(gen_pan_id(), "Caption", model).field("text", raw);
+    let rec = EnrichmentRecord::new(gen_pan_id(), "Caption", model_name).field("text", raw);
     s.pan.write_enrichment(
         id,
-        "caption",
+        STAGE_CAPTION,
         "captionData",
-        model,
+        model_name,
         std::slice::from_ref(&rec),
-        Some(model),
     )?;
     s.pan.set_perception(id, p)
 }

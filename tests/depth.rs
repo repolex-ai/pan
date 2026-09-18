@@ -1,5 +1,5 @@
 //! The depth stage's write path (issue #24): one run lands the map PNG and
-//! the node's sidecar under image/data/depth/, one Depth record hung off a
+//! the node's answer under image/enrichment/depth/, one Depth record hung off a
 //! reference on the image, in the graph AND the image's XMP, and the image
 //! stops being pending for that model.
 
@@ -40,7 +40,14 @@ fn one_depth_run_lands_map_sidecar_record_graph_and_xmp() {
     let (_dir, store) = open();
     let put = store.put(&make_png(4, 4, 1), Some("image/png")).unwrap();
     let id = put.id.clone();
-    let model = "depth-anything/Depth-Anything-V2-Base-hf";
+    let model = "depth-anything-v2-base";
+    let stem = put
+        .media_path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".png")
+        .to_string();
 
     // Pending before: the graph is the queue.
     let pending = store.pending_for(REF_LOCAL, model, 10, None).unwrap();
@@ -52,17 +59,17 @@ fn one_depth_run_lands_map_sidecar_record_graph_and_xmp() {
     let answer: DepthAnswer = serde_json::from_str(FIXTURE).unwrap();
     let rel = store.write_depth(&id, model, &answer).unwrap();
     assert!(
-        rel.starts_with("image/data/depth/"),
-        "record file under data/depth: {rel}"
+        rel.starts_with("image/enrichment/depth/"),
+        "record file under enrichment/depth: {rel}"
     );
-    assert!(rel.ends_with(&format!("{id}.xml")), "{rel}");
+    assert!(
+        rel.ends_with(&format!("/{stem}.depth.{model}.nq")),
+        "source file name, stage, model name, .nq: {rel}"
+    );
     assert!(store.layout.abs(&rel).exists(), "record file written");
 
-    // The map and the sidecar sit beside the record, model id flattened.
-    let map_rel = rel.replace(
-        &format!("{id}.xml"),
-        &format!("{id}.depth-anything-Depth-Anything-V2-Base-hf.png"),
-    );
+    // The map and the answer sit beside the record with the same name.
+    let map_rel = rel.replace(".nq", ".png");
     let map_abs = store.layout.abs(&map_rel);
     assert!(map_abs.exists(), "map PNG at {map_rel}");
     assert!(std::fs::read(&map_abs).unwrap().starts_with(b"\x89PNG"));
@@ -162,7 +169,7 @@ fn an_answer_without_a_map_is_refused_and_the_image_stays_pending() {
     let pending = store.pending_for(REF_LOCAL, "m", 10, None).unwrap();
     assert!(pending.iter().any(|p| p.id == put.id));
     assert!(
-        !store.layout.media_root.join("image/data/depth").exists(),
+        !store.layout.media_root.join("image/enrichment/depth").exists(),
         "nothing written"
     );
 }

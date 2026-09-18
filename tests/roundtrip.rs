@@ -200,10 +200,10 @@ fn full_store_describe_query_search_roundtrip() {
         "idempotent re-add is a no-op"
     );
 
-    // Raw sidecars landed (reembed source of truth).
+    // Raw sidecars landed (reembed source of truth), named by the source file.
     let sidecar = store
         .layout
-        .vector_sidecar_path("image", "test-idx", &wolf.id);
+        .abs(&store.enrichment_rel(&wolf.id, "embed", "test-idx", "npy").unwrap());
     assert!(
         sidecar.exists(),
         "npy sidecar written at {}",

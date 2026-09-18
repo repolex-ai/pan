@@ -18,14 +18,22 @@ pub const DEFAULT_PORT: u16 = 7401;
 pub const DEFAULT_BIND: &str = "127.0.0.1";
 
 /// A configured model endpoint for one stage. `url` is where pand posts the
-/// image; `model` is the name pand records as `pan:model` on every record the
-/// stage writes, so "which model produced this" is data in the graph, never a
-/// guess from a URL.
+/// image; `model` is the string the server behind that URL answers to (the
+/// Iris route forwards it to the Salad node unchanged); `name` is PAN'S
+/// name for the model — what every file the stage writes carries in its
+/// name, what `pan:model` says on every record, and what names the vector
+/// index folder (goodlux, 2026-09-18: standard model names live in the
+/// config, beside the endpoint they describe).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEndpoint {
     pub url: String,
     pub model: String,
+    /// Pan's standard name for the model: lowercase letters, digits and
+    /// dashes, nothing else (`qwen3-8-27b`, `sam3`, `depth-anything-v2-base`).
+    /// Required; pand refuses to start without it.
+    #[serde(default)]
+    pub name: String,
     /// The instruction sent with the image to a captioning endpoint. In the
     /// config file this is the NAME of a plain-text file under
     /// `~/.config/pan/prompts/` (goodlux, 2026-09-08: the prompt text lives
@@ -102,6 +110,21 @@ fn default_concurrency() -> usize {
     1
 }
 
+/// A model name is lowercase letters, digits and dashes, at least one
+/// character, so it is safe in a file name, a folder name and a literal.
+pub fn validate_model_name(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() {
+        return Err("missing".into());
+    }
+    if let Some(c) = name
+        .chars()
+        .find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-'))
+    {
+        return Err(format!("{name:?} contains {c:?}"));
+    }
+    Ok(())
+}
+
 fn default_enabled() -> bool {
     true
 }
@@ -140,7 +163,8 @@ pub struct DaemonConfig {
     pub media_volume: Option<PathBuf>,
     pub bind: String,
     pub port: u16,
-    /// stage name → endpoint. Known stage names: embed, caption, sam3, pose.
+    /// stage name → endpoint. The stage names are exactly the five in
+    /// `layout::STAGES`: caption, segment, pose, depth, embed.
     pub models: BTreeMap<String, ModelEndpoint>,
     pub interval_secs: u64,
     pub batch: usize,
@@ -178,12 +202,6 @@ fn expand_home(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-/// How many leading characters of the store id name its folder on the media
-/// volume. The id itself (graph, wire, `pan:Store`) is always the full hash;
-/// only the folder is short, because a person reads it in `ls`. 6, Rob's pick
-/// (2026-09-04).
-pub const MEDIA_FOLDER_CHARS: usize = 6;
-
 /// Pan's folder inside a soul's directory on the media volume:
 /// `<volume>/<6-char id>/pan/`. The soul comes first — that directory is
 /// everything the soul keeps on the drive, the way its repo root is everything
@@ -192,21 +210,16 @@ pub const MEDIA_FOLDER_CHARS: usize = 6;
 /// drive should see it (Rob, 2026-09-05).
 pub const MEDIA_DIR_ON_VOLUME: &str = "pan";
 
-/// The folder name on the media volume for one store id.
-pub fn media_folder_name(store_id: &str) -> String {
-    store_id.chars().take(MEDIA_FOLDER_CHARS).collect()
-}
 
 impl DaemonConfig {
     /// The media root for one store under this config, or None for the pocket
-    /// default: `<media_volume>/<first 6 chars of the id>/pan`. The full path
-    /// is declared in the store's graph as `pan:mediaRoot`; nothing reads it by
-    /// convention.
+    /// default: `<media_volume>/<store id>/pan` — the store id IS the folder
+    /// name (six characters, goodlux 2026-09-18). The full path is declared
+    /// in the store's graph as `pan:mediaRoot`; nothing reads it by convention.
     pub fn media_root_for(&self, store_id: &str) -> Option<PathBuf> {
-        self.media_volume.as_ref().map(|v| {
-            v.join(media_folder_name(store_id))
-                .join(MEDIA_DIR_ON_VOLUME)
-        })
+        self.media_volume
+            .as_ref()
+            .map(|v| v.join(store_id).join(MEDIA_DIR_ON_VOLUME))
     }
 
     pub fn load() -> Result<Self> {
@@ -233,12 +246,24 @@ impl DaemonConfig {
         }
         let mut models = yml.models;
         for (stage, m) in models.iter_mut() {
+            if !crate::layout::is_stage(stage) {
+                return Err(anyhow!(
+                    "{}: `{stage}` is not a stage; the model blocks are named caption, segment, pose, depth and embed",
+                    path.display()
+                ));
+            }
             if m.url.is_empty() || m.model.is_empty() {
                 return Err(anyhow!(
                     "{}: every model needs both url and model",
                     path.display()
                 ));
             }
+            validate_model_name(&m.name).map_err(|why| {
+                anyhow!(
+                    "{}: model block `{stage}` needs `name:` — Pan's name for the model, lowercase letters, digits and dashes only (e.g. qwen3-8-27b): {why}",
+                    path.display()
+                )
+            })?;
             if m.concurrency == 0 {
                 return Err(anyhow!(
                     "{}: model concurrency must be at least 1",
@@ -314,7 +339,7 @@ mod tests {
         let p = dir.path().join("config.yml");
         std::fs::write(
             &p,
-            "stores:\n  - /souls/a\n  - ~/.pan\ndefault: /souls/a\nport: 7402\nmodels:\n  embed:\n    url: http://127.0.0.1:1215/see_embed\n    model: qwen-vl-2b\n    concurrency: 2\n",
+            "stores:\n  - /souls/a\n  - ~/.pan\ndefault: /souls/a\nport: 7402\nmodels:\n  embed:\n    url: http://127.0.0.1:1215/see_embed\n    model: qwen-vl-2b\n    name: qwen-vl-2b\n    concurrency: 2\n",
         )
         .unwrap();
         let cfg = DaemonConfig::load_from(&p).unwrap();
@@ -335,7 +360,7 @@ mod tests {
         let p = dir.path().join("config.yml");
         std::fs::write(
             &p,
-            "models:\n  pose:\n    url: http://x/see_pose\n    model: rtmw\n    enabled: false\n",
+            "models:\n  pose:\n    url: http://x/see_pose\n    model: rtmw\n    name: rtmw\n    enabled: false\n",
         )
         .unwrap();
         let cfg = DaemonConfig::load_from(&p).unwrap();
@@ -344,20 +369,56 @@ mod tests {
     }
 
     #[test]
-    fn media_folder_is_the_short_prefix_of_the_full_id() {
+    fn media_folder_is_the_store_id() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("config.yml");
-        std::fs::write(&p, "media_volume: /Volumes/p02\n").unwrap();
+        std::fs::write(&p, "media_volume: /Volumes/f00/_pan\n").unwrap();
         let cfg = DaemonConfig::load_from(&p).unwrap();
-        let root = cfg
-            .media_root_for("700c5bd4a969723107c1b92b83c0f1ec1497d9d4")
-            .unwrap();
-        assert_eq!(root, PathBuf::from("/Volumes/p02/700c5b/pan"));
-        // The all-zeros bare store id shortens the same way.
         assert_eq!(
-            media_folder_name("0000000000000000000000000000000000000000"),
-            "000000"
+            cfg.media_root_for("700c5b").unwrap(),
+            PathBuf::from("/Volumes/f00/_pan/700c5b/pan")
         );
+    }
+
+    /// Every model block needs Pan's `name:` for the model, and it has to be
+    /// safe in a file name (goodlux, 2026-09-18).
+    #[test]
+    fn a_model_block_without_a_clean_name_refuses_to_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.yml");
+        std::fs::write(
+            &p,
+            "models:\n  caption:\n    url: http://x/percept/vlm\n    model: qwen/qwen3.8-27b\n",
+        )
+        .unwrap();
+        let err = DaemonConfig::load_from(&p).unwrap_err().to_string();
+        assert!(err.contains("model block `caption` needs `name:`"), "{err}");
+        for bad in ["qwen3.8-27b", "qwen/qwen3", "Qwen3", "a b"] {
+            std::fs::write(
+                &p,
+                format!("models:\n  caption:\n    url: http://x/percept/vlm\n    model: m\n    name: {bad}\n"),
+            )
+            .unwrap();
+            let err = DaemonConfig::load_from(&p).unwrap_err().to_string();
+            assert!(err.contains("needs `name:`"), "{bad}: {err}");
+        }
+        std::fs::write(
+            &p,
+            "models:\n  caption:\n    url: http://x/percept/vlm\n    model: qwen/qwen3.8-27b\n    name: qwen3-8-27b\n",
+        )
+        .unwrap();
+        assert_eq!(
+            DaemonConfig::load_from(&p).unwrap().models["caption"].name,
+            "qwen3-8-27b"
+        );
+        // The stage names are the five stage words; `sam3` is a model, not a stage.
+        std::fs::write(
+            &p,
+            "models:\n  sam3:\n    url: http://x/percept/segment\n    model: facebook/sam3\n    name: sam3\n",
+        )
+        .unwrap();
+        let err = DaemonConfig::load_from(&p).unwrap_err().to_string();
+        assert!(err.contains("`sam3` is not a stage"), "{err}");
     }
 
     #[test]
@@ -398,7 +459,7 @@ mod tests {
         let p = dir.path().join("config.yml");
         std::fs::write(
             &p,
-            "models:\n  pose:\n    url: http://door/percept/pose\n    model: rtmw\n    fallback:\n      url: https://node.example/pose\n      auth: Bearer abc\n",
+            "models:\n  pose:\n    url: http://door/percept/pose\n    model: rtmw\n    name: rtmw\n    fallback:\n      url: https://node.example/pose\n      auth: Bearer abc\n",
         )
         .unwrap();
         let c = DaemonConfig::load_from(&p).unwrap();
@@ -416,7 +477,7 @@ mod tests {
         // Without a fallback there is no fallback target — the stage waits.
         std::fs::write(
             &p,
-            "models:\n  pose:\n    url: http://door/percept/pose\n    model: rtmw\n",
+            "models:\n  pose:\n    url: http://door/percept/pose\n    model: rtmw\n    name: rtmw\n",
         )
         .unwrap();
         assert!(DaemonConfig::load_from(&p).unwrap().models["pose"]

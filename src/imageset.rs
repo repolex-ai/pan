@@ -12,23 +12,24 @@
 //! the answer is a graph pattern, never a list kept on the set. Only a
 //! `pan:Image` may be added; the class name is the promise.
 //!
-//! Every set has its own file, `<store>/imagesets/<id>.xml`, an XMP-style
-//! RDF/XML packet with the same conventions as the image XMP: a root
-//! Description about the set itself, pan: vocabulary only, identities in
-//! git-lex's angle-bracket form. The file is the source of truth: on every
-//! open the store reads `imagesets/*.xml` and rewrites the set nodes in the
-//! graph from them, so the graph is rebuilt from files alone. The store root
-//! is committed (only `_ignore/` is not), so a soul's sets travel with it.
+//! Every set has its own file, `<store>/imagesets/<id>.nq`: the set's quads
+//! as N-Quads, one per line, in Pan's named graph — exactly what the graph
+//! holds for the set (goodlux, 2026-09-18: every record file is N-Quads).
+//! The file is the source of truth: on every open the store reads
+//! `imagesets/*.nq` and rewrites the set nodes in the graph from them, so
+//! the graph is rebuilt from files alone. The store root is committed (only
+//! `_ignore/` is not), so a soul's sets travel with it.
 
 use anyhow::{anyhow, Context, Result};
-use oxigraph::model::{GraphName, Literal, NamedNode, Quad, Term};
+use oxigraph::io::{RdfFormat, RdfParser};
+use oxigraph::model::{Literal, NamedNode, Quad, Term};
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
 
 use crate::config::{PAN_MEDIA_NS, PAN_NS};
 use crate::{
-    bare_id, enrich, gen_pan_id, now_local, pan_iri, validate_pan_id, write_atomic, xmp, Pan,
+    bare_id, enrich, gen_pan_id, now_local, pan_iri, validate_pan_id, write_atomic, Pan,
     PanLayout,
 };
 
@@ -55,70 +56,63 @@ pub fn imageset_iri(id: &str) -> Result<NamedNode> {
         .map_err(|e| anyhow!("imageset IRI: {e}"))
 }
 
-/// The set's file, `imagesets/<id>.xml`: one root Description about the set,
-/// the three declared fields, nothing else. Same packet wrapping as the
-/// image XMP so the same reader parses both.
-pub fn build_imageset_file(p: &ImageSet) -> String {
-    let mut desc = String::with_capacity(512);
-    desc.push_str("    <rdf:Description rdf:about=\"\"");
-    desc.push_str(&format!(" xmlns:pan=\"{PAN_NS}\">\n"));
-    desc.push_str(&format!(
-        "      <pan:id>{}</pan:id>\n",
-        xml_escape(&xmp::bracket_of_iri(&p.iri))
-    ));
-    desc.push_str(&format!(
-        "      <pan:createdDate>{}</pan:createdDate>\n",
-        xml_escape(&p.created_date)
-    ));
-    if let Some(d) = &p.description {
-        desc.push_str(&format!(
-            "      <pan:description>{}</pan:description>\n",
-            xml_escape(d)
-        ));
-    }
-    desc.push_str("    </rdf:Description>\n");
-    xmp::compose_packet(None, &desc)
+/// The set's file, `imagesets/<id>.nq`: the set's quads — type, identity,
+/// creation time, description — one per line, in Pan's graph. Nothing else.
+pub fn build_imageset_file(p: &ImageSet) -> Result<String> {
+    enrich::build_record_file(&Pan::imageset_quads(p)?)
 }
 
-/// Read a set back from its file text. Strict: the root Description must
-/// carry a `pan:id` of the form `<pan/ImageSet/id>` and a `pan:createdDate`;
-/// a file that says less is an error, never a half-set.
+/// Read a set back from its file text. Strict: the file must hold exactly
+/// one node typed `pan:ImageSet` with a `pan:id` of the form
+/// `<pan/ImageSet/id>` (the node's own IRI) and a `pan:createdDate`; a file
+/// that says less, or says it about something else, is an error, never a
+/// half-set.
 pub fn read_imageset_file(text: &str) -> Result<ImageSet> {
-    let subjects = xmp::parse_packet(text).context("parse imageset file")?;
-    let root = subjects
+    let mut quads: Vec<Quad> = Vec::new();
+    for q in RdfParser::from_format(RdfFormat::NQuads).for_slice(text.as_bytes()) {
+        quads.push(q.context("parse imageset file")?);
+    }
+    let typed: Vec<&Quad> = quads
         .iter()
-        .find(|s| s.subject.is_none())
-        .ok_or_else(|| anyhow!("imageset file has no root Description"))?;
-    let one = |local: &str| -> Option<String> {
-        root.facts
-            .iter()
-            .find(|(p, _)| p == &format!("{PAN_NS}{local}"))
-            .and_then(|(_, v)| v.first())
-            .map(|t| t.value().to_string())
+        .filter(|q| q.predicate == crate::rdf_type() && q.object == pan_iri(IMAGESET_CLASS).into())
+        .collect();
+    let node = match typed.as_slice() {
+        [one] => match &one.subject {
+            oxigraph::model::NamedOrBlankNode::NamedNode(n) => n.clone(),
+            _ => return Err(anyhow!("imageset file names its set with a blank node")),
+        },
+        [] => return Err(anyhow!("imageset file has no pan:ImageSet node")),
+        _ => return Err(anyhow!("imageset file holds more than one set")),
     };
-    let id_text = one("id").ok_or_else(|| anyhow!("imageset file has no pan:id"))?;
-    let iri = crate::iri_from_bracket(&id_text)
-        .ok_or_else(|| anyhow!("imageset pan:id is not <pan/ImageSet/id>: {id_text}"))?;
+    let iri = node.as_str().to_string();
     let id = iri
         .strip_prefix(&format!("{PAN_MEDIA_NS}{IMAGESET_CLASS}/"))
-        .ok_or_else(|| anyhow!("imageset pan:id is not <pan/ImageSet/id>: {id_text}"))?
+        .ok_or_else(|| anyhow!("imageset node is not <pan/ImageSet/id>: {iri}"))?
         .to_string();
     validate_pan_id(&id)?;
+    let has_id = quads
+        .iter()
+        .any(|q| q.subject == node.clone().into() && q.predicate == pan_iri("id"));
+    if !has_id {
+        return Err(anyhow!("imageset file has no pan:id"));
+    }
+    let lit = |local: &str| -> Option<String> {
+        quads
+            .iter()
+            .find(|q| q.subject == node.clone().into() && q.predicate == pan_iri(local))
+            .and_then(|q| match &q.object {
+                Term::Literal(l) => Some(l.value().to_string()),
+                _ => None,
+            })
+    };
     let created_date =
-        one("createdDate").ok_or_else(|| anyhow!("imageset file has no pan:createdDate"))?;
+        lit("createdDate").ok_or_else(|| anyhow!("imageset file has no pan:createdDate"))?;
     Ok(ImageSet {
         id,
         iri,
-        description: one("description"),
+        description: lit("description"),
         created_date,
     })
-}
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 impl Pan {
@@ -128,7 +122,8 @@ impl Pan {
     }
 
     fn imageset_file(&self, id: &str) -> PathBuf {
-        self.imagesets_root().join(format!("{id}.xml"))
+        self.imagesets_root()
+            .join(format!("{id}.{}", PanLayout::RECORD_EXT))
     }
 
     /// Resolve a bare id to the set's IRI, if the graph holds a set by it.
@@ -143,7 +138,7 @@ impl Pan {
                 Some((&node).into()),
                 Some(crate::rdf_type().as_ref()),
                 Some(pan_iri(IMAGESET_CLASS).as_ref().into()),
-                Some(GraphName::DefaultGraph.as_ref()),
+                Some(crate::config::pan_graph_ref()),
             )
             .next()
             .is_some();
@@ -153,21 +148,21 @@ impl Pan {
     /// The three facts of a set as graph quads: type, identity, creation
     /// time, description — spelled pan: in the graph exactly as in the file
     /// (goodlux, 2026-09-17).
-    fn imageset_quads(p: &ImageSet) -> Result<Vec<Quad>> {
+    pub(crate) fn imageset_quads(p: &ImageSet) -> Result<Vec<Quad>> {
         let node = imageset_iri(&p.id)?;
         let mut quads = vec![
             Quad::new(
                 node.clone(),
                 crate::rdf_type(),
                 pan_iri(IMAGESET_CLASS),
-                GraphName::DefaultGraph,
+                crate::config::pan_graph(),
             ),
             enrich::self_id_quad(&node)?,
             Quad::new(
                 node.clone(),
                 pan_iri("createdDate"),
                 Literal::new_simple_literal(&p.created_date),
-                GraphName::DefaultGraph,
+                crate::config::pan_graph(),
             ),
         ];
         if let Some(d) = &p.description {
@@ -175,7 +170,7 @@ impl Pan {
                 node,
                 pan_iri("description"),
                 Literal::new_simple_literal(d),
-                GraphName::DefaultGraph,
+                crate::config::pan_graph(),
             ));
         }
         Ok(quads)
@@ -191,7 +186,7 @@ impl Pan {
                 Some((&node).into()),
                 None,
                 None,
-                Some(GraphName::DefaultGraph.as_ref()),
+                Some(crate::config::pan_graph_ref()),
             )
             .collect::<std::result::Result<_, _>>()
             .context("read imageset node")?;
@@ -236,7 +231,7 @@ impl Pan {
         let path = self.imageset_file(&p.id);
         fs::create_dir_all(self.imagesets_root())
             .with_context(|| format!("create {}", self.imagesets_root().display()))?;
-        write_atomic(&path, build_imageset_file(&p).as_bytes())?;
+        write_atomic(&path, build_imageset_file(&p)?.as_bytes())?;
         if let Err(e) = self.write_imageset_node(&p) {
             let _ = fs::remove_file(&path);
             return Err(e);
@@ -251,7 +246,7 @@ impl Pan {
             None,
             Some(crate::rdf_type().as_ref()),
             Some(pan_iri(IMAGESET_CLASS).as_ref().into()),
-            Some(GraphName::DefaultGraph.as_ref()),
+            Some(crate::config::pan_graph_ref()),
         ) {
             let q = q.context("list imagesets")?;
             let oxigraph::model::NamedOrBlankNode::NamedNode(node) = &q.subject else {
@@ -280,7 +275,7 @@ impl Pan {
             Some(node.into()),
             None,
             None,
-            Some(GraphName::DefaultGraph.as_ref()),
+            Some(crate::config::pan_graph_ref()),
         ) {
             let q = q.context("read imageset")?;
             let value = match &q.object {
@@ -314,7 +309,7 @@ impl Pan {
             None,
             Some(pan_iri("relatedToId").as_ref()),
             Some((&node).into()),
-            Some(GraphName::DefaultGraph.as_ref()),
+            Some(crate::config::pan_graph_ref()),
         ) {
             let q = q.context("read members")?;
             if let oxigraph::model::NamedOrBlankNode::NamedNode(s) = &q.subject {
@@ -344,7 +339,7 @@ impl Pan {
                     media.clone(),
                     crate::rdf_type(),
                     pan_iri("Image"),
-                    GraphName::DefaultGraph,
+                    crate::config::pan_graph(),
                 )
                 .as_ref(),
             )
@@ -356,7 +351,7 @@ impl Pan {
                     Some((&media).into()),
                     Some(crate::rdf_type().as_ref()),
                     None,
-                    Some(GraphName::DefaultGraph.as_ref()),
+                    Some(crate::config::pan_graph_ref()),
                 )
                 .filter_map(|q| q.ok())
                 .find_map(|q| match q.object {
@@ -368,7 +363,7 @@ impl Pan {
                 "{media_id} is a pan:{class}, not a pan:Image; an ImageSet takes images only. A set for that media kind is not declared yet."
             ));
         }
-        let edge = Quad::new(media, pan_iri("relatedToId"), set, GraphName::DefaultGraph);
+        let edge = Quad::new(media, pan_iri("relatedToId"), set, crate::config::pan_graph());
         if self
             .store
             .contains(edge.as_ref())
@@ -388,7 +383,7 @@ impl Pan {
         let Some(media) = self.subject_for(media_id)? else {
             return Err(anyhow!("id not found: {media_id}"));
         };
-        let edge = Quad::new(media, pan_iri("relatedToId"), set, GraphName::DefaultGraph);
+        let edge = Quad::new(media, pan_iri("relatedToId"), set, crate::config::pan_graph());
         if !self
             .store
             .contains(edge.as_ref())
@@ -405,7 +400,7 @@ impl Pan {
         self.restamp(media_id)
     }
 
-    /// Rebuild every set node from `imagesets/*.xml`. Called at every open,
+    /// Rebuild every set node from `imagesets/*.nq`. Called at every open,
     /// so the graph never says a set the files do not. A file whose id does
     /// not match its name, or that is not a set at all, is an error: the
     /// store does not open over a set it cannot read. Returns how many sets
@@ -420,7 +415,7 @@ impl Pan {
             .with_context(|| format!("read {}", root.display()))?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
-                p.extension().and_then(|e| e.to_str()) == Some("xml")
+                p.extension().and_then(|e| e.to_str()) == Some(PanLayout::RECORD_EXT)
                     && !p
                         .file_name()
                         .and_then(|f| f.to_str())
@@ -467,18 +462,23 @@ mod tests {
             description: Some("portraits & <tests>".into()),
             created_date: "2026-09-16T12:00:00-07:00".into(),
         };
-        let text = build_imageset_file(&p);
+        let text = build_imageset_file(&p).unwrap();
         assert!(
-            text.contains("<pan:id>&lt;pan/ImageSet/abcd2345&gt;</pan:id>"),
+            text.contains("<https://repolex.ai/pan/ImageSet/abcd2345> <https://repolex.ai/ontology/pan/id> <https://repolex.ai/pan/ImageSet/abcd2345>"),
             "{text}"
         );
         assert!(
-            text.contains("<pan:createdDate>2026-09-16T12:00:00-07:00</pan:createdDate>"),
+            text.contains("<https://repolex.ai/ontology/pan/createdDate> \"2026-09-16T12:00:00-07:00\""),
             "{text}"
         );
         assert!(
-            text.contains("<pan:description>portraits &amp; &lt;tests&gt;</pan:description>"),
+            text.contains("<https://repolex.ai/ontology/pan/description> \"portraits & <tests>\""),
             "{text}"
+        );
+        assert_eq!(text.lines().count(), 4, "type, id, createdDate, description");
+        assert!(
+            text.lines().all(|l| l.ends_with(&format!("<{}> .", crate::config::PAN_GRAPH))),
+            "every line in Pan's graph: {text}"
         );
         assert!(!text.contains("git-lex"), "the file carries pan: only");
         assert!(
@@ -490,10 +490,17 @@ mod tests {
 
     #[test]
     fn a_set_file_without_identity_is_refused() {
-        let text = xmp::compose_packet(None, &format!("    <rdf:Description rdf:about=\"\" xmlns:pan=\"{PAN_NS}\">\n      <pan:description>x</pan:description>\n    </rdf:Description>\n"));
+        let g = crate::config::PAN_GRAPH;
+        let text = format!(
+            "<https://repolex.ai/pan/ImageSet/abcd2345> <https://repolex.ai/ontology/pan/description> \"x\" <{g}> .\n"
+        );
         let err = read_imageset_file(&text).unwrap_err().to_string();
-        assert!(err.contains("pan:id"), "{err}");
-        let text = xmp::compose_packet(None, &format!("    <rdf:Description rdf:about=\"\" xmlns:pan=\"{PAN_NS}\">\n      <pan:id>&lt;pan/Image/abcd2345&gt;</pan:id>\n      <pan:createdDate>2026-09-16T12:00:00-07:00</pan:createdDate>\n    </rdf:Description>\n"));
+        assert!(err.contains("no pan:ImageSet node"), "{err}");
+        let text = format!(
+            "<https://repolex.ai/pan/Image/abcd2345> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://repolex.ai/ontology/pan/ImageSet> <{g}> .\n\
+             <https://repolex.ai/pan/Image/abcd2345> <https://repolex.ai/ontology/pan/id> <https://repolex.ai/pan/Image/abcd2345> <{g}> .\n\
+             <https://repolex.ai/pan/Image/abcd2345> <https://repolex.ai/ontology/pan/createdDate> \"2026-09-16T12:00:00-07:00\" <{g}> .\n"
+        );
         let err = read_imageset_file(&text).unwrap_err().to_string();
         assert!(err.contains("not <pan/ImageSet/id>"), "{err}");
     }

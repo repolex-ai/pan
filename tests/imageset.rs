@@ -2,7 +2,7 @@
 //! renamed from Photoset, pan.ttl 0.4.7, goodlux 2026-09-17): a set is three
 //! facts in its own file and in the graph; membership is pan:relatedToId on
 //! the image, in the graph AND in the image's XMP; the graph is rebuilt from
-//! imagesets/*.xml on open; only a pan:Image may be a member.
+//! imagesets/*.nq on open; only a pan:Image may be a member.
 
 use pan::Pan;
 
@@ -62,18 +62,22 @@ fn a_set_is_a_file_and_a_node_and_membership_is_an_edge_from_the_image() {
     );
     assert_eq!(set.iri, format!("{}ImageSet/{}", pan::PAN_MEDIA_NS, set.id));
 
-    // The file: imagesets/<id>.xml at the store root, the three facts only.
-    let file = dir.path().join("imagesets").join(format!("{}.xml", set.id));
+    // The file: imagesets/<id>.nq at the store root, the three facts only.
+    let file = dir.path().join("imagesets").join(format!("{}.nq", set.id));
     let text = std::fs::read_to_string(&file).expect("the set has its own file");
     assert!(
-        text.contains(&format!("<pan:id>&lt;pan/ImageSet/{}&gt;</pan:id>", set.id)),
+        text.contains(&format!("<{iri}> <{}id> <{iri}> ", pan::PAN_NS, iri = set.iri)),
         "{text}"
     );
     assert!(
-        text.contains("<pan:description>portraits</pan:description>"),
+        text.contains(&format!("<{}description> \"portraits\"", pan::PAN_NS)),
         "{text}"
     );
-    assert!(text.contains("<pan:createdDate>"), "{text}");
+    assert!(text.contains(&format!("<{}createdDate> ", pan::PAN_NS)), "{text}");
+    assert!(
+        text.lines().all(|l| l.ends_with(&format!("<{}> .", pan::PAN_GRAPH))),
+        "every line in Pan's graph: {text}"
+    );
     assert!(
         !text.contains("member") && !text.contains("git-lex"),
         "{text}"
@@ -216,8 +220,8 @@ fn the_graph_is_rebuilt_from_the_set_files_on_open() {
             created_date: "2026-09-16T10:00:00-07:00".into(),
         };
         std::fs::write(
-            dir.path().join("imagesets/handmade.xml"),
-            pan::imageset::build_imageset_file(&edited),
+            dir.path().join("imagesets/handmade.nq"),
+            pan::imageset::build_imageset_file(&edited).unwrap(),
         )
         .unwrap();
         // And the first set's file changed its description under the graph's feet.
@@ -226,8 +230,8 @@ fn the_graph_is_rebuilt_from_the_set_files_on_open() {
             ..set.clone()
         };
         std::fs::write(
-            dir.path().join("imagesets").join(format!("{}.xml", set.id)),
-            pan::imageset::build_imageset_file(&changed),
+            dir.path().join("imagesets").join(format!("{}.nq", set.id)),
+            pan::imageset::build_imageset_file(&changed).unwrap(),
         )
         .unwrap();
         (set, edited)
@@ -261,8 +265,8 @@ fn a_set_file_whose_name_and_id_disagree_refuses_the_open() {
         created_date: "2026-09-16T10:00:00-07:00".into(),
     };
     std::fs::write(
-        dir.path().join("imagesets/other.xml"),
-        pan::imageset::build_imageset_file(&p),
+        dir.path().join("imagesets/other.nq"),
+        pan::imageset::build_imageset_file(&p).unwrap(),
     )
     .unwrap();
     let err = match Pan::open(dir.path()) {
