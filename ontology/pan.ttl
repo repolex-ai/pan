@@ -8,7 +8,7 @@
 <https://repolex.ai/ontology/pan> a owl:Ontology ;
     rdfs:label "Pan media store ontology" ;
     rdfs:comment "Identity, location, timing and model-derived enrichment facts Pan records for stored media." ;
-    owl:versionInfo "0.4.16" .
+    owl:versionInfo "0.4.17" .
 
 pan:Node a owl:Class ;
     rdfs:subClassOf subtexture:Thing , git-lex:Thing ;
@@ -51,6 +51,12 @@ pan:mediaType a owl:DatatypeProperty ;
 pan:sourceFile a owl:DatatypeProperty ;
     rdfs:label "source file" ;
     rdfs:comment "Path of the file this source was made from, relative to pan:mediaRoot; the source's own path when it arrived as PNG. Never an absolute path; never omitted." ;
+    rdfs:domain pan:Media ;
+    rdfs:range xsd:string .
+
+pan:pixelSha256Hash a owl:DatatypeProperty ;
+    rdfs:label "pixel sha256 hash" ;
+    rdfs:comment "sha256 of the image's decoded pixels, nothing dropped. Written by pand at ingest; not an identity and not settable by hand." ;
     rdfs:domain pan:Media ;
     rdfs:range xsd:string .
 
@@ -545,6 +551,7 @@ pan:Media rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty pan:height     ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:thumbnail  ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:modelPromptPath ; owl:maxCardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:pixelSha256Hash ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:renderRequestInformation ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:imageTechnicalScore ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:imageTechnicalCritique ; owl:maxCardinality 1 ] ,
