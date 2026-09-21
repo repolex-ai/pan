@@ -54,10 +54,10 @@ pan:sourceFile a owl:DatatypeProperty ;
     rdfs:domain pan:Media ;
     rdfs:range xsd:string .
 
-pan:fileSha256Hash a owl:DatatypeProperty ;
-    rdfs:label "file sha256 hash" ;
-    rdfs:comment "sha256 of the whole file except its XMP. Written by pand at ingest; not an identity and not settable by hand." ;
-    rdfs:domain pan:Media ;
+pan:imageSha256Hash a owl:DatatypeProperty ;
+    rdfs:label "image sha256 hash" ;
+    rdfs:comment "sha256 of the whole image file except its XMP. Written by pand at ingest; not an identity and not settable by hand." ;
+    rdfs:domain pan:Image ;
     rdfs:range xsd:string .
 
 pan:renderRequestInformation a owl:DatatypeProperty ;
@@ -551,7 +551,7 @@ pan:Media rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty pan:height     ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:thumbnail  ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:modelPromptPath ; owl:maxCardinality 1 ] ,
-    [ a owl:Restriction ; owl:onProperty pan:fileSha256Hash ; owl:maxCardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:imageSha256Hash ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:renderRequestInformation ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:imageTechnicalScore ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:imageTechnicalCritique ; owl:maxCardinality 1 ] ,
