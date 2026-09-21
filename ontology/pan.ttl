@@ -8,12 +8,17 @@
 <https://repolex.ai/ontology/pan> a owl:Ontology ;
     rdfs:label "Pan media store ontology" ;
     rdfs:comment "Identity, location, timing and model-derived enrichment facts Pan records for stored media." ;
-    owl:versionInfo "0.4.17" .
+    owl:versionInfo "0.4.18" .
 
 pan:Node a owl:Class ;
     rdfs:subClassOf subtexture:Thing , git-lex:Thing ;
     rdfs:label "Node" ;
     rdfs:comment "Abstract root entity for the Pan media store; sits under subtexture:Thing." .
+
+pan:NamedGraph a owl:Class ;
+    rdfs:subClassOf subtexture:NamedGraph ;
+    rdfs:label "NamedGraph" ;
+    rdfs:comment "The named graph every Pan fact is written into: <pan/NamedGraph/pan>, the same in every store. Written by pand; never authored." .
 
 pan:Store a owl:Class ;
     rdfs:subClassOf pan:Node ;
@@ -277,7 +282,7 @@ pan:MediaSet a owl:Class ;
 pan:ImageSet a owl:Class ;
     rdfs:subClassOf pan:MediaSet ;
     rdfs:label "ImageSet" ;
-    rdfs:comment "An unordered set of Pan media holding only pan:Image; its own file imagesets/<id>.xml on disk, from which the graph is rebuilt. Do not put an ordering on it." .
+    rdfs:comment "An unordered set of Pan media holding only pan:Image; its own file ImageSet/<id>.nq on disk, from which the graph is rebuilt. Do not put an ordering on it." .
 
 pan:VideoSet a owl:Class ;
     rdfs:subClassOf pan:MediaSet ;
