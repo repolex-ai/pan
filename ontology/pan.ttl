@@ -8,7 +8,7 @@
 <https://repolex.ai/ontology/pan> a owl:Ontology ;
     rdfs:label "Pan media store ontology" ;
     rdfs:comment "Identity, location, timing and model-derived enrichment facts Pan records for stored media." ;
-    owl:versionInfo "0.4.18" .
+    owl:versionInfo "0.4.19" .
 
 pan:Node a owl:Class ;
     rdfs:subClassOf subtexture:Thing , git-lex:Thing ;
@@ -195,8 +195,14 @@ pan:id a owl:ObjectProperty ;
 pan:createdDate a owl:DatatypeProperty ;
     owl:equivalentProperty subtexture:createdDate , git-lex:createdDate ;
     rdfs:label "created date" ;
-    rdfs:comment "When Pan created this record, RFC3339 system local time; the file spelling of git-lex:createdDate. Written by pand, never by hand." ;
+    rdfs:comment "When the Pan record was created, RFC3339 system local time; the file spelling of git-lex:createdDate. Not when the media was made; that is pan:mediaCreatedDate." ;
     rdfs:domain pan:Node ;
+    rdfs:range xsd:dateTime .
+
+pan:mediaCreatedDate a owl:DatatypeProperty ;
+    rdfs:label "media created date" ;
+    rdfs:comment "When the media was made, as its own metadata says: a render time, a capture time. RFC3339 system local time. Absent when the file carries no such date." ;
+    rdfs:domain pan:Media ;
     rdfs:range xsd:dateTime .
 
 pan:description a owl:DatatypeProperty ;
@@ -551,6 +557,7 @@ pan:Media rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty pan:mediaType  ; owl:cardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:sourceFile ; owl:cardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:createdDate ; owl:cardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:mediaCreatedDate ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:enrichmentCompleteDate ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:width      ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:height     ; owl:maxCardinality 1 ] ,
