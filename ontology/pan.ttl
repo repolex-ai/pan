@@ -8,7 +8,7 @@
 <https://repolex.ai/ontology/pan> a owl:Ontology ;
     rdfs:label "Pan media store ontology" ;
     rdfs:comment "Identity, location, timing and model-derived enrichment facts Pan records for stored media." ;
-    owl:versionInfo "0.4.21" .
+    owl:versionInfo "0.4.22" .
 
 pan:Node a owl:Class ;
     rdfs:subClassOf subtexture:Thing , git-lex:Thing ;
@@ -34,12 +34,29 @@ pan:mediaRoot a owl:DatatypeProperty ;
 pan:Media a owl:Class ;
     rdfs:subClassOf pan:Node ;
     rdfs:label "Media" ;
-    rdfs:comment "A stored media object. Pan's facts and the producer's copia block ride in its XMP; everything it arrived with is kept. IRI <pan/Image/id>." .
+    rdfs:comment "A stored media object. Pan's facts and the producer's copia block ride in its XMP; everything it arrived with is kept. IRI <pan/Image/id> or <pan/Video/id>." .
 
 pan:Image a owl:Class ;
     rdfs:subClassOf pan:Media ;
     rdfs:label "Image" ;
     rdfs:comment "Media whose bytes are a raster image. Region and pose enrichment are facts about pixels and are declared on Image, not Media." .
+
+pan:Video a owl:Class ;
+    rdfs:subClassOf pan:Media ;
+    rdfs:label "Video" ;
+    rdfs:comment "Media whose bytes are a moving picture (MP4 or MOV), with or without sound: a clip, or a film stitched from clips. IRI <pan/Video/id>." .
+
+pan:duration a owl:DatatypeProperty ;
+    rdfs:label "duration" ;
+    rdfs:comment "Running time in seconds, as the file says. pand reads it; never send it." ;
+    rdfs:domain pan:Video ;
+    rdfs:range xsd:decimal .
+
+pan:frameRate a owl:DatatypeProperty ;
+    rdfs:label "frame rate" ;
+    rdfs:comment "Frames per second, as the file says. pand reads it; never send it." ;
+    rdfs:domain pan:Video ;
+    rdfs:range xsd:decimal .
 
 pan:mediaPath a owl:DatatypeProperty ;
     rdfs:label "media path" ;
@@ -286,6 +303,12 @@ pan:isRejected a owl:DatatypeProperty ;
     rdfs:domain pan:Media ;
     rdfs:range xsd:boolean .
 
+pan:note a owl:DatatypeProperty ;
+    rdfs:label "note" ;
+    rdfs:comment "Arbitrary notes about the media, written by a person. One value; overwrite it, do not repeat the key." ;
+    rdfs:domain pan:Media ;
+    rdfs:range xsd:string .
+
 pan:MediaSet a owl:Class ;
     rdfs:subClassOf subtexture:Set , pan:Node ;
     rdfs:label "MediaSet" ;
@@ -299,7 +322,7 @@ pan:ImageSet a owl:Class ;
 pan:VideoSet a owl:Class ;
     rdfs:subClassOf pan:MediaSet ;
     rdfs:label "VideoSet" ;
-    rdfs:comment "Stub: an unordered set of Pan media holding only video; not yet implemented — no pan:Video media class exists yet and nothing writes one." .
+    rdfs:comment "An unordered set of Pan media holding only pan:Video. Nothing writes one yet. Do not put an ordering on it." .
 
 pan:AudioSet a owl:Class ;
     rdfs:subClassOf pan:MediaSet ;
@@ -586,6 +609,7 @@ pan:Media rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty pan:mediaCreatedDate ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:enrichmentCompleteDate ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:updatedDate ; owl:maxCardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:note       ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:width      ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:height     ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:thumbnail  ; owl:maxCardinality 1 ] ,
@@ -601,6 +625,10 @@ pan:Media rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty pan:rating     ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:isPicked   ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:isRejected ; owl:maxCardinality 1 ] .
+
+pan:Video rdfs:subClassOf
+    [ a owl:Restriction ; owl:onProperty pan:duration  ; owl:maxCardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:frameRate ; owl:maxCardinality 1 ] .
 
 pan:MediaSet rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty pan:id ; owl:cardinality 1 ] ,
