@@ -8,7 +8,7 @@
 <https://repolex.ai/ontology/pan> a owl:Ontology ;
     rdfs:label "Pan media store ontology" ;
     rdfs:comment "Identity, location, timing and model-derived enrichment facts Pan records for stored media." ;
-    owl:versionInfo "0.4.20" .
+    owl:versionInfo "0.4.21" .
 
 pan:Node a owl:Class ;
     rdfs:subClassOf subtexture:Thing , git-lex:Thing ;
@@ -387,6 +387,11 @@ pan:Depth a owl:Class ;
     rdfs:label "Depth" ;
     rdfs:comment "One monocular depth estimate: a normalized depth map for the whole image, with the range it was normalized from." .
 
+pan:Face a owl:Class ;
+    rdfs:subClassOf pan:Node ;
+    rdfs:label "Face" ;
+    rdfs:comment "One detected face: its box, five landmarks, head orientation, confidence and identity vector. Not a person; nothing here says whose." .
+
 pan:regionData a owl:ObjectProperty ;
     rdfs:label "region data" ;
     rdfs:comment "Reference to a segmentation output file holding this image's regions." ;
@@ -400,6 +405,11 @@ pan:poseData a owl:ObjectProperty ;
 pan:depthData a owl:ObjectProperty ;
     rdfs:label "depth data" ;
     rdfs:comment "Reference to a depth-estimation output file holding this image's depth map." ;
+    rdfs:domain pan:Image ; rdfs:range pan:Enrichment .
+
+pan:faceData a owl:ObjectProperty ;
+    rdfs:label "face data" ;
+    rdfs:comment "Reference to a face-detection output file holding this image's faces; a run that found none still writes one." ;
     rdfs:domain pan:Image ; rdfs:range pan:Enrichment .
 
 pan:captionData a owl:ObjectProperty ;
@@ -498,12 +508,12 @@ pan:polygon a owl:DatatypeProperty ;
 pan:bbox a owl:DatatypeProperty ;
     rdfs:label "bounding box" ;
     rdfs:comment "'x1,y1,x2,y2' in pixel coordinates." ;
-    rdfs:domain pan:Region ; rdfs:range xsd:string .
+    rdfs:domain pan:Node ; rdfs:range xsd:string .
 
 pan:score a owl:DatatypeProperty ;
     rdfs:label "score" ;
     rdfs:comment "Model confidence, 0..1." ;
-    rdfs:domain pan:Region ; rdfs:range xsd:decimal .
+    rdfs:domain pan:Node ; rdfs:range xsd:decimal .
 
 pan:maskPath a owl:DatatypeProperty ;
     rdfs:label "mask path" ;
@@ -527,13 +537,13 @@ pan:text a owl:DatatypeProperty ;
 
 pan:dim a owl:DatatypeProperty ;
     rdfs:label "dimension" ;
-    rdfs:comment "Length of the embedding vector." ;
-    rdfs:domain pan:Embedding ; rdfs:range xsd:integer .
+    rdfs:comment "Length of the vector." ;
+    rdfs:domain pan:Node ; rdfs:range xsd:integer .
 
 pan:vectorPath a owl:DatatypeProperty ;
     rdfs:label "vector path" ;
     rdfs:comment "Path to the .npy vector file, relative to pan:mediaRoot. The searchable copy lives in the index; this file is the rebuildable source." ;
-    rdfs:domain pan:Embedding ; rdfs:range xsd:string .
+    rdfs:domain pan:Node ; rdfs:range xsd:string .
 
 pan:depthMapPath a owl:DatatypeProperty ;
     rdfs:label "depth map path" ;
@@ -549,6 +559,16 @@ pan:depthMax a owl:DatatypeProperty ;
     rdfs:label "depth max" ;
     rdfs:comment "Upper bound of raw model depth the map was normalized from. Needed to compare maps." ;
     rdfs:domain pan:Depth ; rdfs:range xsd:decimal .
+
+pan:landmarks a owl:DatatypeProperty ;
+    rdfs:label "landmarks" ;
+    rdfs:comment "'x,y;…' five points in pixel coordinates, in the model's order: left eye, right eye, nose, mouth left, mouth right." ;
+    rdfs:domain pan:Face ; rdfs:range xsd:string .
+
+pan:headPose a owl:DatatypeProperty ;
+    rdfs:label "head pose" ;
+    rdfs:comment "'pitch,yaw,roll' in degrees, as the model reported them." ;
+    rdfs:domain pan:Face ; rdfs:range xsd:string .
 
 pan:Node rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty pan:id ; owl:cardinality 1 ] .
@@ -657,3 +677,14 @@ pan:Depth rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty pan:depthMax     ; owl:cardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:width        ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:height       ; owl:maxCardinality 1 ] .
+
+pan:Face rdfs:subClassOf
+    [ a owl:Restriction ; owl:onProperty pan:id ; owl:cardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:model        ; owl:cardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:producedDate ; owl:cardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:bbox         ; owl:cardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:score        ; owl:cardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:landmarks    ; owl:cardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:headPose     ; owl:maxCardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:vectorPath   ; owl:cardinality 1 ] ,
+    [ a owl:Restriction ; owl:onProperty pan:dim          ; owl:cardinality 1 ] .
