@@ -8,7 +8,7 @@
 <https://repolex.ai/ontology/pan> a owl:Ontology ;
     rdfs:label "Pan media store ontology" ;
     rdfs:comment "Identity, location, timing and model-derived enrichment facts Pan records for stored media." ;
-    owl:versionInfo "0.4.22" .
+    owl:versionInfo "0.4.23" .
 
 pan:Node a owl:Class ;
     rdfs:subClassOf subtexture:Thing , git-lex:Thing ;
@@ -302,12 +302,6 @@ pan:isRejected a owl:DatatypeProperty ;
     rdfs:comment "true when a person rejected this media. Set or unset it; never write false to mean unknown." ;
     rdfs:domain pan:Media ;
     rdfs:range xsd:boolean .
-
-pan:note a owl:DatatypeProperty ;
-    rdfs:label "note" ;
-    rdfs:comment "Arbitrary notes about the media, written by a person. One value; overwrite it, do not repeat the key." ;
-    rdfs:domain pan:Media ;
-    rdfs:range xsd:string .
 
 pan:MediaSet a owl:Class ;
     rdfs:subClassOf subtexture:Set , pan:Node ;
@@ -609,7 +603,6 @@ pan:Media rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty pan:mediaCreatedDate ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:enrichmentCompleteDate ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:updatedDate ; owl:maxCardinality 1 ] ,
-    [ a owl:Restriction ; owl:onProperty pan:note       ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:width      ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:height     ; owl:maxCardinality 1 ] ,
     [ a owl:Restriction ; owl:onProperty pan:thumbnail  ; owl:maxCardinality 1 ] ,
