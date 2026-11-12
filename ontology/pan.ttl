@@ -8,7 +8,7 @@
 <https://repolex.ai/ontology/pan> a owl:Ontology ;
     rdfs:label "Pan media store ontology" ;
     rdfs:comment "Identity, location, timing and model-derived enrichment facts Pan records for stored media." ;
-    owl:versionInfo "0.4.25" .
+    owl:versionInfo "0.4.26" .
 
 pan:Node a owl:Class ;
     rdfs:subClassOf subtexture:Thing , git-lex:Thing ;
@@ -328,7 +328,7 @@ pan:ImageSet a owl:Class ;
 pan:VideoSet a owl:Class ;
     rdfs:subClassOf pan:MediaSet ;
     rdfs:label "VideoSet" ;
-    rdfs:comment "An unordered set of Pan media holding only pan:Video. Nothing writes one yet. Do not put an ordering on it." .
+    rdfs:comment "An unordered set of Pan media holding only pan:Video; its own file VideoSet/<id>.nq on disk, from which the graph is rebuilt. Do not put an ordering on it." .
 
 pan:AudioSet a owl:Class ;
     rdfs:subClassOf pan:MediaSet ;
