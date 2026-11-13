@@ -163,13 +163,37 @@ fn imagesets_work_through_a_running_pand_and_survive_a_restart() {
         assert!(a1.starts_with("<pan/Image/"), "{a1}");
 
         // Create: one set per store. The command prints the set's id.
+        // Without an id of its own the set gets a random one; with one
+        // (goodlux, 2026-11-13) the id is the name, and a store goes first.
         set_a = home
             .pan(&["imageset", "create", "lora candidates"])
             .unwrap();
         set_b = home
-            .pan(&["imageset", "create", "bbbbbb", "second store"])
+            .pan(&["imageset", "create", "bbbbbb", "second-store", "second store"])
             .unwrap();
         assert!(set_a.starts_with("<pan/ImageSet/"), "{set_a}");
+        assert_eq!(set_b, "<pan/ImageSet/second-store>");
+        // The old two-word form, `<user-id> "<description>"`, is refused by
+        // name rather than making a set called bbbbbb in the default store.
+        let err = home
+            .pan(&["imageset", "create", "bbbbbb", "second store"])
+            .unwrap_err();
+        assert!(err.contains("bbbbbb is a store") && err.contains("Nothing was created"), "{err}");
+        // A taken id is a conflict; a bad one is refused before anything is written.
+        let err = home
+            .pan(&["imageset", "create", "bbbbbb", "second-store", "again"])
+            .unwrap_err();
+        assert!(err.contains("409") && err.contains("already exists"), "{err}");
+        let err = home
+            .pan(&["imageset", "create", "no spaces", "x"])
+            .unwrap_err();
+        assert!(err.contains("400") && err.contains("only [A-Za-z0-9_-] allowed"), "{err}");
+        let named = home
+            .pan(&["imageset", "create", "20261113-portraits", "portraits"])
+            .unwrap();
+        assert_eq!(named, "<pan/ImageSet/20261113-portraits>");
+        let list_a = home.pan(&["imageset", "list"]).unwrap();
+        assert!(list_a.contains("20261113-portraits") && list_a.contains("portraits"), "{list_a}");
 
         // The file is where it was decided to be: _ignore/ImageSet/<id>.nq.
         let bare = set_a

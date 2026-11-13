@@ -9,7 +9,7 @@
 //!   pan set   <pan/Image/id> key=value … → write any fact pan.ttl declares on an image (rating=4 isPicked=true)
 //!   pan unset <pan/Image/id> key …       → remove them
 //!   pan redo  <pan/Image/id> embed
-//!   pan imageset create [<user-id>] "<description>" → <pan/ImageSet/id>
+//!   pan imageset create [<user-id>] [<id>] "<description>" → <pan/ImageSet/id>; <id> is the name
 //!   pan imageset list   [<user-id>]                 → every set in the store
 //!   pan imageset show   <pan/ImageSet/id>           → its facts and its media
 //!   pan imageset add    <pan/ImageSet/id> <pan/Image/id>
@@ -19,7 +19,7 @@
 //! genesis SHA, or of a bare store id);
 //! absent = pand's configured default. No flags.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::path::Path;
 
 fn usage() -> ! {
@@ -58,8 +58,11 @@ fn usage() -> ! {
            pan redo  <pan/Image/id> embed\n      \
                Run one stage again: caption, embed, segment, pose, depth or face.\n      \
                Images only; videos do not go through the stages.\n  \
-           pan imageset create [<user-id>] \"<description>\"\n      \
-               Start a named set of images in a store.\n  \
+           pan imageset create [<user-id>] [<id>] \"<description>\"\n      \
+               Start a set of images. <id> is the set's name and its address,\n      \
+               <pan/ImageSet/<id>>: letters, digits, - and _, not already a\n      \
+               media id or a set. Without one the set gets a random id. The\n      \
+               store id, when given, comes first.\n  \
            pan imageset list   [<user-id>]\n      \
                The sets in one store; the default store when none is named.\n  \
            pan imageset show   <pan/ImageSet/id>\n      \
@@ -327,18 +330,46 @@ fn main() -> Result<()> {
             };
             match (sub.as_str(), args) {
                 ("create", args) => {
-                    let (user, description) = match args {
-                        [d] => (None, d.clone()),
-                        [user, d] => (Some(user.clone()), d.clone()),
+                    // `create <id> "<description>"` names the set (goodlux,
+                    // 2026-11-13: the id IS the readable name, for both
+                    // kinds); `create "<description>"` alone takes a random
+                    // id. A store goes first: `create <user-id> <id> "<d>"`.
+                    let (user, id, description) = match args {
+                        [d] => (None, None, d.clone()),
+                        [id, d] => (None, Some(id.clone()), d.clone()),
+                        [user, id, d] => (Some(user.clone()), Some(id.clone()), d.clone()),
                         _ => usage(),
                     };
+                    // Before 2026-11-13 the two-word form was `<user-id>
+                    // "<description>"`. A store id in the id's place would
+                    // now make a set called `700c5b` in the default store;
+                    // say so instead.
+                    if let (None, Some(id)) = (&user, &id) {
+                        let stores = check(c.get(format!("{base}/stores")).send().map_err(not_running)?)?;
+                        let is_store = stores
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|s| s.get("id").and_then(|i| i.as_str()) == Some(id.as_str()));
+                        if is_store {
+                            bail!(
+                                "{id} is a store, not a set id. To make a set in that store, name the set too:\n  \
+                                 pan {noun} create {id} <id> \"{description}\"\n\
+                                 Nothing was created."
+                            );
+                        }
+                    }
                     let url = match &user {
                         Some(u) => format!("{base}/stores/{u}/{plural}"),
                         None => format!("{base}/{plural}"),
                     };
+                    let mut body = serde_json::json!({ "description": description });
+                    if let Some(id) = &id {
+                        body["id"] = serde_json::Value::String(id.clone());
+                    }
                     let v = check(
                         c.post(url)
-                            .json(&serde_json::json!({ "description": description }))
+                            .json(&body)
                             .send()
                             .map_err(not_running)?,
                     )?;

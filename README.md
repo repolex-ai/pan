@@ -29,10 +29,10 @@ pan info  '<https://repolex.ai/pan/Image/k7m2p9x4>'
 pan set '<https://repolex.ai/pan/Image/k7m2p9x4>' rating=4 isPicked=true
 
 # 5. Curate a set; membership is written on the image, in the graph and its XMP
-pan imageset create "portraits"
-# → <pan/ImageSet/abcd2345>
-pan imageset add '<pan/ImageSet/abcd2345>' '<pan/Image/k7m2p9x4>'
-pan imageset show '<pan/ImageSet/abcd2345>'
+pan imageset create 20261113-portraits "portraits"
+# → <pan/ImageSet/20261113-portraits>   (the id is the name; leave it off for a random one)
+pan imageset add '<pan/ImageSet/20261113-portraits>' '<pan/Image/k7m2p9x4>'
+pan imageset show '<pan/ImageSet/20261113-portraits>'
 
 # 6. Query the knowledge graph via SPARQL
 pan query 'SELECT ?s ?r WHERE { ?s pan:rating ?r . FILTER(?r >= 4) }'

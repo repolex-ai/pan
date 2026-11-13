@@ -242,6 +242,15 @@ pub struct ImageSetDeleted {
 
 #[derive(Deserialize, ToSchema)]
 pub struct ImageSetCreateBody {
+    /// The set's id, the readable name it is known by everywhere:
+    /// `20261104-uncharted-style-prudhon-chalk` makes
+    /// `<pan/VideoSet/20261104-uncharted-style-prudhon-chalk>` (goodlux,
+    /// 2026-11-13: the identifier itself is the clear name, for both kinds).
+    /// `[A-Za-z0-9_-]`, 1 to 200 characters, not already a media id or a set
+    /// of either kind; refused with 400 or 409 otherwise. Left out, pand
+    /// makes a random eight-character id.
+    #[serde(default)]
+    pub id: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
 }
@@ -345,6 +354,9 @@ fn map_err(e: anyhow::Error) -> ApiError {
     let msg = format!("{e:#}");
     if msg.contains("not found") || msg.contains("unknown store") {
         ApiError(StatusCode::NOT_FOUND, msg)
+    } else if msg.contains("already exists") {
+        // A set id the caller named is taken: the caller picks another.
+        ApiError(StatusCode::CONFLICT, msg)
     } else if msg.contains("unknown prefix")
         || msg.contains("invalid")
         || msg.contains("SPARQL error")
@@ -1710,11 +1722,18 @@ async fn create_mediaset_in(
 ) -> Result<(StatusCode, Json<ImageSetResponse>), ApiError> {
     let store = d.store_for(store_id).map_err(map_err)?;
     let s2 = store.clone();
-    let p =
-        tokio::task::spawn_blocking(move || s2.pan.mediaset_create(kind, body.description.as_deref()))
-            .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(map_err)?;
+    let p = tokio::task::spawn_blocking(move || {
+        let description = body.description.as_deref();
+        // A caller that names the id gets that id (goodlux, 2026-11-13); the
+        // same checks as a file arriving with relatedToId=<pan/VideoSet/id>.
+        match body.id.as_deref().map(str::trim).filter(|i| !i.is_empty()) {
+            Some(id) => s2.pan.mediaset_create_with(kind, id, description),
+            None => s2.pan.mediaset_create(kind, description),
+        }
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(map_err)?;
     Ok((
         StatusCode::CREATED,
         Json(imageset_out(&store, p, Some(Vec::new()))),

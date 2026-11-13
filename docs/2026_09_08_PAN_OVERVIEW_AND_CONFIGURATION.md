@@ -481,6 +481,19 @@ including `relatedToId=` on `pan set` and a file that arrives naming the
 set. A clip's link to the still it was made from is a plain
 `relatedToId='<pan/Image/id>'`, set the same way.
 
+A set's id is its readable name (goodlux, 2026-11-13: the identifier itself
+is the clear name, for both kinds). `pan videoset create
+20261104-uncharted-style-prudhon-chalk "Uncharted, Prudhon chalk style"`
+makes `<pan/VideoSet/20261104-uncharted-style-prudhon-chalk>`; over HTTP
+the same is `{"id": "...", "description": "..."}` to `POST /videosets` or
+`POST /stores/{id}/videosets`, and `/imagesets` the same way. The id is
+letters, digits, `-` and `_`, 1 to 200 characters, and must not already be
+a media id or a set of either kind: a taken id is answered 409, a malformed
+one 400, and nothing is written. Without an id the set gets a random
+eight-character one. On the command line a store comes first, `pan videoset
+create <user-id> <id> "<description>"`; a store id in the id's place is
+refused by name rather than becoming a set called `700c5b`.
+
 A set is destroyed with `pan imageset delete '<pan/ImageSet/id>'`, or
 `DELETE /imagesets/{id}` over HTTP. Every member's link to the set is
 removed, in the graph and in the member's file, and the set's node and file
