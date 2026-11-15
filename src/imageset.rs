@@ -143,7 +143,7 @@ fn mediaset_quads(p: &MediaSet) -> Result<Vec<Quad>> {
         Quad::new(
             node.clone(),
             pan_iri("createdDate"),
-            Literal::new_simple_literal(&p.created_date),
+            crate::date_literal(&p.created_date),
             crate::config::pan_graph(),
         ),
     ];
@@ -151,7 +151,7 @@ fn mediaset_quads(p: &MediaSet) -> Result<Vec<Quad>> {
         quads.push(Quad::new(
             node.clone(),
             pan_iri("updatedDate"),
-            Literal::new_simple_literal(u),
+            crate::date_literal(u),
             crate::config::pan_graph(),
         ));
     }

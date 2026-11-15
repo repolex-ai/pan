@@ -539,14 +539,16 @@ Pose needs nothing and runs at once.
 A date in the graph is an `xsd:dateTime`, never text (goodlux, 2026-11-15).
 Text orders by its characters, so two dates either side of a clock change
 come out in the wrong order, and a text value and a typed value of the same
-property sort apart. Since that day `pan:mediaCreatedDate` and
-`pan:renderRequestDate` are typed by every route: a file's XMP,
-`POST /media/{id}/xmp` and `POST /media/{id}/set`. XMP itself still carries
-the date as plain text; pand puts the type on as it reads. A store that
-held text values from before is brought into line with
-`POST /stores/{id}/retype-dates`, which changes the graph only, reports per
-property how many values it retyped, and names any value that is not an
-RFC3339 date with a zone instead of touching it. Pan's own dates
-(`createdDate`, `updatedDate`, `producedDate`, `enrichmentCompleteDate`) are
-still text and follow once every reader that compares them as text is
-changed.
+property sort apart. Since that day all six date properties are typed by
+every route and in every file pand writes: the producer's
+`pan:mediaCreatedDate` and `pan:renderRequestDate` (from a file's XMP,
+`POST /media/{id}/xmp` and `POST /media/{id}/set`) and Pan's own
+`createdDate`, `updatedDate`, `producedDate` and `enrichmentCompleteDate`.
+XMP itself still carries a date as plain text; pand puts the type on as it
+reads. The JSON routes return the same strings as before. A SPARQL query
+that compares one of these against a plain string literal matches nothing:
+compare against `"..."^^xsd:dateTime`. A store that held text values from
+before is brought into line with `POST /stores/{id}/retype-dates`, which
+changes the graph only, reports per property how many values it retyped,
+and names any value that is not an RFC3339 date with a zone instead of
+touching it.

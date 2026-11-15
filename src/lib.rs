@@ -159,16 +159,31 @@ pub fn iri_from_bracket(text: &str) -> Option<String> {
 /// asked for (pan.ttl 0.4.19 and 0.4.25).
 pub const PRODUCER_DATES: [&str; 2] = ["mediaCreatedDate", "renderRequestDate"];
 
-/// The date properties Pan writes as `xsd:dateTime`, the type pan.ttl
-/// declares for them, by every route: a file's XMP, `POST /media/{id}/xmp`
-/// and `POST /media/{id}/set` (goodlux, 2026-11-15: a date is a dateTime in
-/// the graph, never text; text sorts by its characters, so two dates either
-/// side of a clock change order wrongly, and text and typed values of one
-/// property sort apart). The producer's two dates are first; Pan's own
-/// dates (createdDate, updatedDate, producedDate, enrichmentCompleteDate)
-/// join this list once every reader that compares them as text is changed.
-/// `retype_dates` brings what a store already holds into line.
-pub const TYPED_DATES: [&str; 2] = PRODUCER_DATES;
+/// The date properties of pan.ttl, every one stored as `xsd:dateTime`, the
+/// type declared for it, by every route and in every file Pan writes
+/// (goodlux, 2026-11-15: a date is a dateTime in the graph, never text; text
+/// sorts by its characters, so two dates either side of a clock change order
+/// wrongly, and text and typed values of one property sort apart). The
+/// producer's two dates and Pan's own four. `retype_dates` brings what a
+/// store already holds into line.
+pub const TYPED_DATES: [&str; 6] = [
+    "mediaCreatedDate",
+    "renderRequestDate",
+    "createdDate",
+    "updatedDate",
+    "producedDate",
+    "enrichmentCompleteDate",
+];
+
+/// The literal a pan: property's value is stored as: `xsd:dateTime` for a
+/// date, plain text for everything else written through this door.
+pub(crate) fn pan_literal(local: &str, value: &str) -> Literal {
+    if TYPED_DATES.contains(&local) {
+        date_literal(value)
+    } else {
+        Literal::new_simple_literal(value)
+    }
+}
 
 /// The literal a date is stored as: its RFC3339 text, typed `xsd:dateTime`.
 pub(crate) fn date_literal(value: &str) -> Literal {
@@ -185,8 +200,10 @@ pub struct RetypedDates {
     /// Values that were `xsd:dateTime` already.
     pub already_typed: usize,
     /// Text values that are not an RFC3339 date with a zone: left as they
-    /// were, and named so a person can look.
+    /// were, and named so a person can look. The first 50.
     pub unreadable: Vec<String>,
+    /// How many such values there are in all.
+    pub unreadable_count: usize,
 }
 
 /// Accept an identity in any form a caller hands over — `<pan/Image/x>`, the
@@ -3848,31 +3865,17 @@ impl Pan {
                 property: local.to_string(),
                 ..Default::default()
             };
+            // Read and write in turns of 5,000: a store holds millions of
+            // producedDate values, too many to gather first. The scan reads
+            // the graph as it was when it began, so what is written behind
+            // it is not seen twice.
             let mut text: Vec<Quad> = Vec::new();
-            for q in self
-                .store
-                .quads_for_pattern(None, Some(pred.as_ref()), None, Some(g.as_ref()))
-            {
-                let q = q.context("scan graph")?;
-                let Term::Literal(lit) = &q.object else {
-                    continue;
-                };
-                if lit.datatype().as_str() == xsd_date_time {
-                    report.already_typed += 1;
-                } else if chrono::DateTime::parse_from_rfc3339(lit.value()).is_ok() {
-                    text.push(q);
-                } else {
-                    report
-                        .unreadable
-                        .push(format!("{} {:?}", q.subject, lit.value()));
-                }
-            }
-            for batch in text.chunks(5000) {
+            let commit = |batch: &mut Vec<Quad>| -> Result<usize> {
                 let mut t = self
                     .store
                     .start_transaction()
                     .context("start transaction")?;
-                for q in batch {
+                for q in batch.iter() {
                     let Term::Literal(lit) = &q.object else {
                         continue;
                     };
@@ -3888,8 +3891,35 @@ impl Pan {
                     );
                 }
                 t.commit().context("commit retyped dates")?;
-                report.retyped += batch.len();
+                let n = batch.len();
+                batch.clear();
+                Ok(n)
+            };
+            for q in self
+                .store
+                .quads_for_pattern(None, Some(pred.as_ref()), None, Some(g.as_ref()))
+            {
+                let q = q.context("scan graph")?;
+                let Term::Literal(lit) = &q.object else {
+                    continue;
+                };
+                if lit.datatype().as_str() == xsd_date_time {
+                    report.already_typed += 1;
+                } else if chrono::DateTime::parse_from_rfc3339(lit.value()).is_ok() {
+                    text.push(q);
+                    if text.len() >= 5000 {
+                        report.retyped += commit(&mut text)?;
+                    }
+                } else if report.unreadable.len() < 50 {
+                    report
+                        .unreadable
+                        .push(format!("{} {:?}", q.subject, lit.value()));
+                    report.unreadable_count += 1;
+                } else {
+                    report.unreadable_count += 1;
+                }
             }
+            report.retyped += commit(&mut text)?;
             if report.retyped > 0 {
                 self.changed();
             }
@@ -4195,7 +4225,7 @@ impl Pan {
         Quad::new(
             subject.clone(),
             pan_iri(local),
-            Literal::new_simple_literal(value),
+            pan_literal(local, value),
             crate::config::pan_graph(),
         )
     }
@@ -4391,17 +4421,34 @@ mod add_xmp_tests {
         };
         let old = pan.put(&other, Some("image/png")).unwrap();
         let subject = NamedNode::new(old.iri.clone()).unwrap();
+        let as_text = |local: &str, v: &str| {
+            Quad::new(subject.clone(), pan_iri(local), Literal::new_simple_literal(v), crate::config::pan_graph())
+        };
         pan.insert_quads(&[
-            pan.quad(&subject, "renderRequestDate", "2026-10-31T23:30:00-07:00"),
-            pan.quad(&subject, "mediaCreatedDate", "last tuesday"),
+            as_text("renderRequestDate", "2026-10-31T23:30:00-07:00"),
+            as_text("mediaCreatedDate", "last tuesday"),
+            as_text("producedDate", "2026-10-31T23:31:00-07:00"),
         ])
         .unwrap();
+        // Pan's own dates are typed as it writes them.
+        let created = pan
+            .facts_for(&old.id)
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p == &format!("{PAN_NS}createdDate"))
+            .and_then(|(_, v)| v.first().cloned())
+            .unwrap();
+        assert!(graph_has(&pan, &old.iri, &format!("{PAN_NS}createdDate"), &typed(&created)));
+        assert!(graph_has(&pan, &old.iri, &format!("{PAN_NS}updatedDate"), &typed(&created)));
         let report = pan.retype_dates().unwrap();
         let of = |name: &str| report.iter().find(|r| r.property == name).unwrap().clone();
         assert_eq!((of("renderRequestDate").retyped, of("renderRequestDate").already_typed), (1, 1));
         assert_eq!((of("mediaCreatedDate").retyped, of("mediaCreatedDate").already_typed), (0, 1));
         assert_eq!(of("mediaCreatedDate").unreadable.len(), 1);
         assert!(of("mediaCreatedDate").unreadable[0].contains("last tuesday"));
+        assert_eq!(of("mediaCreatedDate").unreadable_count, 1);
+        assert_eq!(of("producedDate").retyped, 1);
+        assert_eq!(of("createdDate").retyped, 0, "written typed, nothing to do");
         assert!(graph_has(&pan, &old.iri, &rrd, &typed("2026-10-31T23:30:00-07:00")));
         assert!(!graph_has(&pan, &old.iri, &rrd, "\"2026-10-31T23:30:00-07:00\""));
         let again = pan.retype_dates().unwrap();

@@ -313,8 +313,10 @@ pub struct RetypedDatesOut {
     /// Values that were `xsd:dateTime` already.
     pub already_typed: usize,
     /// Text values that are not an RFC3339 date with a zone, left as they
-    /// were: the subject and the value, for a person to look at.
+    /// were: the subject and the value, for a person to look at. The first 50.
     pub unreadable: Vec<String>,
+    /// How many such values there are in all.
+    pub unreadable_count: usize,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -1810,6 +1812,7 @@ async fn retype_dates(
                 retyped: p.retyped,
                 already_typed: p.already_typed,
                 unreadable: p.unreadable,
+                unreadable_count: p.unreadable_count,
             })
             .collect(),
     }))

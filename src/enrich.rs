@@ -21,7 +21,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use oxigraph::io::RdfFormat;
-use oxigraph::model::{Literal, NamedNode, Quad, Term};
+use oxigraph::model::{NamedNode, Quad, Term};
 use std::path::Path;
 
 use crate::config::{now_local, PAN_MEDIA_NS, PAN_NS};
@@ -290,7 +290,7 @@ fn pan_quad(subject: &NamedNode, local: &str, value: &str) -> Result<Quad> {
         subject.clone(),
         NamedNode::new(format!("{PAN_NS}{local}"))
             .map_err(|e| anyhow!("bad predicate {local}: {e}"))?,
-        Literal::new_simple_literal(value),
+        crate::pan_literal(local, value),
         crate::config::pan_graph(),
     ))
 }
