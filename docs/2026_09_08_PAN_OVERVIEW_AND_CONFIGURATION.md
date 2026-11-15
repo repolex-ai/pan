@@ -533,3 +533,20 @@ two captions and the render request the file arrived with (the scene fields,
 scores and critiques stay out of it), so both wait until the caption stage
 has written its fields.
 Pose needs nothing and runs at once.
+
+## Dates are xsd:dateTime
+
+A date in the graph is an `xsd:dateTime`, never text (goodlux, 2026-11-15).
+Text orders by its characters, so two dates either side of a clock change
+come out in the wrong order, and a text value and a typed value of the same
+property sort apart. Since that day `pan:mediaCreatedDate` and
+`pan:renderRequestDate` are typed by every route: a file's XMP,
+`POST /media/{id}/xmp` and `POST /media/{id}/set`. XMP itself still carries
+the date as plain text; pand puts the type on as it reads. A store that
+held text values from before is brought into line with
+`POST /stores/{id}/retype-dates`, which changes the graph only, reports per
+property how many values it retyped, and names any value that is not an
+RFC3339 date with a zone instead of touching it. Pan's own dates
+(`createdDate`, `updatedDate`, `producedDate`, `enrichmentCompleteDate`) are
+still text and follow once every reader that compares them as text is
+changed.

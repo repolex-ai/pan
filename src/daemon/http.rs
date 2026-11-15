@@ -303,6 +303,26 @@ pub struct RenameNamespaceResponse {
     pub quads: usize,
 }
 
+/// `POST /stores/{id}/retype-dates`: what happened to one date property.
+#[derive(Serialize, ToSchema)]
+pub struct RetypedDatesOut {
+    /// The property's local name, e.g. `renderRequestDate`.
+    pub property: String,
+    /// Text values that are now `xsd:dateTime`.
+    pub retyped: usize,
+    /// Values that were `xsd:dateTime` already.
+    pub already_typed: usize,
+    /// Text values that are not an RFC3339 date with a zone, left as they
+    /// were: the subject and the value, for a person to look at.
+    pub unreadable: Vec<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct RetypeDatesResponse {
+    pub store: String,
+    pub properties: Vec<RetypedDatesOut>,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct IndexRebuildResponse {
     pub store: String,
@@ -1764,6 +1784,37 @@ async fn rename_namespace(
     }))
 }
 
+#[utoipa::path(post, path = "/stores/{id}/retype-dates", tag = "media", params(("id" = String, Path, description = "Store id")),
+    responses((status = 200, description = "Every date this store held as text is now xsd:dateTime, per property", body = RetypeDatesResponse), (status = 404, body = ErrorBody)))]
+/// A date is an `xsd:dateTime` in the graph (goodlux, 2026-11-15). Before
+/// that day a date read from a file's XMP was kept as text while the same
+/// date set through `/media/{id}/set` was typed, and the two sort apart.
+/// This brings a store's existing values into line: the graph only, no file
+/// is rewritten, and a second call changes nothing.
+async fn retype_dates(
+    State(d): State<Shared>,
+    AxPath(store_id): AxPath<String>,
+) -> Result<Json<RetypeDatesResponse>, ApiError> {
+    let store = d.store_for(Some(&store_id)).map_err(map_err)?;
+    let s2 = store.clone();
+    let r = tokio::task::spawn_blocking(move || s2.pan.retype_dates())
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(map_err)?;
+    Ok(Json(RetypeDatesResponse {
+        store: store.entry.id.clone(),
+        properties: r
+            .into_iter()
+            .map(|p| RetypedDatesOut {
+                property: p.property,
+                retyped: p.retyped,
+                already_typed: p.already_typed,
+                unreadable: p.unreadable,
+            })
+            .collect(),
+    }))
+}
+
 #[utoipa::path(post, path = "/stores/{id}/indexes/{name}/rebuild", tag = "query",
     params(("id" = String, Path, description = "Store id"), ("name" = String, Path, description = "Index name = the model label, e.g. buffalo-l or qwen3-vl-embedding-2b")),
     responses((status = 200, description = "The index was built again from the graph and the .npy files on disk and replaced the one in use", body = IndexRebuildResponse),
@@ -2023,9 +2074,9 @@ async fn videoset_remove(
     info(title = "pand", description = "The Pan daemon: every media store on this machine, one door. This document IS the interface spec."),
     paths(health, stores, deliver, deliver_to, get_media, get_thumbnail, get_embedding, delete_media, get_facts, get_state, set_fields, unset_fields, query, search, similar_faces, rebuild_index, store_embeddings, store_images_changed, store_sparql_get, store_sparql_post,
           imagesets, store_imagesets, create_imageset, create_store_imageset, get_imageset, delete_imageset, imageset_add, imageset_remove,
-          videosets, store_videosets, create_videoset, create_store_videoset, get_videoset, delete_videoset, videoset_add, videoset_remove, rename_namespace, redo, add_xmp),
+          videosets, store_videosets, create_videoset, create_store_videoset, get_videoset, delete_videoset, videoset_add, videoset_remove, rename_namespace, retype_dates, redo, add_xmp),
     components(schemas(HealthResponse, StoreInfo, IndexInfo, Delivered, FactsResponse, StageStatus, StateResponse, QueryBody, SearchBody, SearchResponse, Hit, FaceHit, SimilarFacesResponse, IndexRebuildResponse, ErrorBody,
-                       ImageSetResponse, ImageSetDeleted, ImageSetCreateBody, ImageSetMemberBody, RenameNamespaceBody, RenameNamespaceResponse, RedoBody, RedoResponse)),
+                       ImageSetResponse, ImageSetDeleted, ImageSetCreateBody, ImageSetMemberBody, RenameNamespaceBody, RenameNamespaceResponse, RetypeDatesResponse, RetypedDatesOut, RedoBody, RedoResponse)),
     tags(
         (name = "meta", description = "Daemon + store status"),
         (name = "media", description = "Deliver, read, describe, delete"),
@@ -2080,6 +2131,7 @@ pub fn router(d: Shared) -> Router {
         )
         .route("/stores/{id}/media", post(deliver_to))
         .route("/stores/{id}/rename-namespace", post(rename_namespace))
+        .route("/stores/{id}/retype-dates", post(retype_dates))
         .route("/stores/{id}/indexes/{name}/rebuild", post(rebuild_index))
         .route(
             "/stores/{id}/sparql",

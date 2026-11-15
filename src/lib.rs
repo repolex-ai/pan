@@ -159,6 +159,36 @@ pub fn iri_from_bracket(text: &str) -> Option<String> {
 /// asked for (pan.ttl 0.4.19 and 0.4.25).
 pub const PRODUCER_DATES: [&str; 2] = ["mediaCreatedDate", "renderRequestDate"];
 
+/// The date properties Pan writes as `xsd:dateTime`, the type pan.ttl
+/// declares for them, by every route: a file's XMP, `POST /media/{id}/xmp`
+/// and `POST /media/{id}/set` (goodlux, 2026-11-15: a date is a dateTime in
+/// the graph, never text; text sorts by its characters, so two dates either
+/// side of a clock change order wrongly, and text and typed values of one
+/// property sort apart). The producer's two dates are first; Pan's own
+/// dates (createdDate, updatedDate, producedDate, enrichmentCompleteDate)
+/// join this list once every reader that compares them as text is changed.
+/// `retype_dates` brings what a store already holds into line.
+pub const TYPED_DATES: [&str; 2] = PRODUCER_DATES;
+
+/// The literal a date is stored as: its RFC3339 text, typed `xsd:dateTime`.
+pub(crate) fn date_literal(value: &str) -> Literal {
+    Literal::new_typed_literal(value, NamedNode::new_unchecked(format!("{XSD_NS}dateTime")))
+}
+
+/// What `retype_dates` did to one property.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RetypedDates {
+    /// The property's local name, `renderRequestDate`.
+    pub property: String,
+    /// Text values that are now `xsd:dateTime`.
+    pub retyped: usize,
+    /// Values that were `xsd:dateTime` already.
+    pub already_typed: usize,
+    /// Text values that are not an RFC3339 date with a zone: left as they
+    /// were, and named so a person can look.
+    pub unreadable: Vec<String>,
+}
+
 /// Accept an identity in any form a caller hands over — `<pan/Image/x>`, the
 /// full IRI, or the bare id — and return the bare id.
 pub fn bare_id(given: &str) -> String {
@@ -3801,6 +3831,74 @@ impl Pan {
         Ok(())
     }
 
+    /// Bring the dates this store already holds to the type pan.ttl
+    /// declares: every `TYPED_DATES` value stored as text becomes the same
+    /// text typed `xsd:dateTime` (goodlux, 2026-11-15). The graph only; the
+    /// files are not touched, since XMP carries a date as text either way
+    /// and the reader types it on the way in. A value that is not an
+    /// RFC3339 date with a zone is left alone and reported. Running it again
+    /// changes nothing.
+    pub fn retype_dates(&self) -> Result<Vec<RetypedDates>> {
+        let g = crate::config::pan_graph();
+        let xsd_date_time = format!("{XSD_NS}dateTime");
+        let mut out = Vec::new();
+        for local in TYPED_DATES {
+            let pred = pan_iri(local);
+            let mut report = RetypedDates {
+                property: local.to_string(),
+                ..Default::default()
+            };
+            let mut text: Vec<Quad> = Vec::new();
+            for q in self
+                .store
+                .quads_for_pattern(None, Some(pred.as_ref()), None, Some(g.as_ref()))
+            {
+                let q = q.context("scan graph")?;
+                let Term::Literal(lit) = &q.object else {
+                    continue;
+                };
+                if lit.datatype().as_str() == xsd_date_time {
+                    report.already_typed += 1;
+                } else if chrono::DateTime::parse_from_rfc3339(lit.value()).is_ok() {
+                    text.push(q);
+                } else {
+                    report
+                        .unreadable
+                        .push(format!("{} {:?}", q.subject, lit.value()));
+                }
+            }
+            for batch in text.chunks(5000) {
+                let mut t = self
+                    .store
+                    .start_transaction()
+                    .context("start transaction")?;
+                for q in batch {
+                    let Term::Literal(lit) = &q.object else {
+                        continue;
+                    };
+                    t.remove(q.as_ref());
+                    t.insert(
+                        Quad::new(
+                            q.subject.clone(),
+                            q.predicate.clone(),
+                            date_literal(lit.value()),
+                            q.graph_name.clone(),
+                        )
+                        .as_ref(),
+                    );
+                }
+                t.commit().context("commit retyped dates")?;
+                report.retyped += batch.len();
+            }
+            if report.retyped > 0 {
+                self.changed();
+            }
+            report.unreadable.sort();
+            out.push(report);
+        }
+        Ok(out)
+    }
+
     /// Move every fact in this store from one namespace to another: a
     /// predicate or IRI object under `from` becomes the same name under `to`,
     /// in the graph and in each image's XMP. Written for the copia facts
@@ -4254,6 +4352,73 @@ mod add_xmp_tests {
     }
 
     #[test]
+    fn a_date_is_a_datetime_by_every_door_and_old_text_is_retyped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pan = Pan::open(dir.path()).unwrap();
+        let typed = |v: &str| format!("\"{v}\"^^<{XSD_NS}dateTime>");
+        let rrd = format!("{PAN_NS}renderRequestDate");
+        let mcd = format!("{PAN_NS}mediaCreatedDate");
+
+        // Door 1: XMP added to a stored image. The packet says the date as
+        // text, which is all XMP can say; the graph holds a dateTime.
+        let a = pan.put(&tiny_png(), Some("image/png")).unwrap();
+        let fragment = format!(
+            "<rdf:Description rdf:about=\"\" xmlns:pan=\"{PAN_NS}\"><pan:renderRequestDate>2026-11-13T10:40:24-08:00</pan:renderRequestDate><pan:mediaCreatedDate>2026-11-13T10:41:00-08:00</pan:mediaCreatedDate></rdf:Description>"
+        );
+        pan.add_xmp(&a.id, &fragment).unwrap();
+        assert!(graph_has(&pan, &a.iri, &rrd, &typed("2026-11-13T10:40:24-08:00")));
+        assert!(graph_has(&pan, &a.iri, &mcd, &typed("2026-11-13T10:41:00-08:00")));
+        assert!(!graph_has(&pan, &a.iri, &rrd, "\"2026-11-13T10:40:24-08:00\""), "no text copy beside it");
+
+        // Door 2: the file arrives carrying the date; read back from the
+        // file Pan wrote, it is typed too.
+        let bytes = fs::read(pan.layout.abs(&a.media_path)).unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let pan2 = Pan::open(dir2.path()).unwrap();
+        let b = pan2.put(&bytes, Some("image/png")).unwrap();
+        assert!(graph_has(&pan2, &b.iri, &rrd, &typed("2026-11-13T10:40:24-08:00")));
+
+        // What a store held before: the same dates as text. One pass types
+        // them, leaves what is not a date alone and says so, and a second
+        // pass has nothing to do.
+        let other = {
+            let img = image::RgbaImage::from_fn(8, 8, |x, y| image::Rgba([y as u8, x as u8, 99, 255]));
+            let mut out = Vec::new();
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .unwrap();
+            out
+        };
+        let old = pan.put(&other, Some("image/png")).unwrap();
+        let subject = NamedNode::new(old.iri.clone()).unwrap();
+        pan.insert_quads(&[
+            pan.quad(&subject, "renderRequestDate", "2026-10-31T23:30:00-07:00"),
+            pan.quad(&subject, "mediaCreatedDate", "last tuesday"),
+        ])
+        .unwrap();
+        let report = pan.retype_dates().unwrap();
+        let of = |name: &str| report.iter().find(|r| r.property == name).unwrap().clone();
+        assert_eq!((of("renderRequestDate").retyped, of("renderRequestDate").already_typed), (1, 1));
+        assert_eq!((of("mediaCreatedDate").retyped, of("mediaCreatedDate").already_typed), (0, 1));
+        assert_eq!(of("mediaCreatedDate").unreadable.len(), 1);
+        assert!(of("mediaCreatedDate").unreadable[0].contains("last tuesday"));
+        assert!(graph_has(&pan, &old.iri, &rrd, &typed("2026-10-31T23:30:00-07:00")));
+        assert!(!graph_has(&pan, &old.iri, &rrd, "\"2026-10-31T23:30:00-07:00\""));
+        let again = pan.retype_dates().unwrap();
+        assert!(again.iter().all(|r| r.retyped == 0), "{again:?}");
+
+        // Why it matters: 23:30 -07:00 on 31 October is BEFORE 00:10 -08:00
+        // on 1 November... as an instant it is 06:30Z against 08:10Z, and
+        // typed values order by the instant.
+        let q = format!(
+            "SELECT ?s WHERE {{ GRAPH ?g {{ ?s <{rrd}> ?d }} }} ORDER BY ?d"
+        );
+        let QueryResults::Solutions(sols) = pan.query(&q).unwrap() else { panic!() };
+        let order: Vec<String> = sols.map(|s| term_str(s.unwrap().get("s").unwrap())).collect();
+        assert_eq!(order, vec![old.iri.clone(), a.iri.clone()]);
+    }
+
+    #[test]
     fn producer_dates_land_in_file_and_graph_after_arrival() {
         let dir = tempfile::tempdir().unwrap();
         let pan = Pan::open(dir.path()).unwrap();
@@ -4267,7 +4432,7 @@ mod add_xmp_tests {
         assert_eq!(added.statements, 2);
         assert_eq!(added.inserted, 2);
         assert_eq!(added.descriptions, 2);
-        assert!(graph_has(&pan, &put.iri, &format!("{PAN_NS}mediaCreatedDate"), "\"2026-11-01T03:58:12-08:00\""));
+        assert!(graph_has(&pan, &put.iri, &format!("{PAN_NS}mediaCreatedDate"), &format!("\"2026-11-01T03:58:12-08:00\"^^<{XSD_NS}dateTime>")));
         assert!(graph_has(&pan, moment, "https://repolex.ai/ontology/copia/renderRequestDate", "\"2026-09-19T23:23:45-07:00\""));
         // The file carries both: the producer's Description as written, and
         // Pan's own block re-authored with the date.

@@ -509,6 +509,26 @@ fn finish_producer_quads(quads: Vec<oxigraph::model::Quad>) -> Vec<oxigraph::mod
     quads
         .into_iter()
         .map(|q| {
+            // A date is an xsd:dateTime in the graph, never text (goodlux,
+            // 2026-11-15). XMP carries the producer's dates as plain text,
+            // so the declared type is put on here, the one place every
+            // arriving statement passes. The text is left as it came: the
+            // caller's RFC3339 check still refuses what is not a date.
+            let p = q.predicate.as_str();
+            let is_date = crate::TYPED_DATES
+                .iter()
+                .any(|local| p.strip_prefix(PAN_NS) == Some(*local));
+            match (&q.object, is_date) {
+                (Term::Literal(lit), true) => oxigraph::model::Quad::new(
+                    q.subject.clone(),
+                    q.predicate.clone(),
+                    crate::date_literal(lit.value()),
+                    q.graph_name.clone(),
+                ),
+                _ => q,
+            }
+        })
+        .map(|q| {
             let p = q.predicate.as_str();
             if p != pan_related_to && p != git_lex_related_to {
                 return q;
