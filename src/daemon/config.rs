@@ -140,6 +140,9 @@ struct ConfigYml {
     /// How many days of model-call log files to keep under
     /// `<config dir>/logs/calls/`. Absent = 30.
     log_keep_days: Option<u32>,
+    /// Who says who a caller is. Absent = nobody: pand reads no identity
+    /// from a request (Pan on its own). See daemon/identity.rs.
+    identity: Option<super::identity::IdentityYml>,
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +167,9 @@ pub struct DaemonConfig {
     /// setting, default one month). Files older than this under
     /// `<config dir>/logs/calls/` are removed at start and once a day.
     pub log_keep_days: u32,
+    /// The identity provider this install uses; `Off` when config.yml has no
+    /// `identity:` block (goodlux, 2026-11-16).
+    pub identity: super::identity::Identity,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -431,8 +437,21 @@ impl DaemonConfig {
                 m.prompt = Some(text);
             }
         }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let identity = super::identity::Identity::from_config(
+            yml.identity
+                .as_ref()
+                .map(|i| super::identity::IdentityYml {
+                    provider: i.provider.clone(),
+                    keys: i.keys.as_deref().map(expand_home),
+                })
+                .as_ref(),
+            home.as_deref(),
+        )
+        .with_context(|| path.display().to_string())?;
         Ok(DaemonConfig {
             path: path.to_path_buf(),
+            identity,
             stores,
             default: yml.default.map(|p| expand_home(&p)),
             media_volume: yml.media_volume.map(|p| expand_home(&p)),

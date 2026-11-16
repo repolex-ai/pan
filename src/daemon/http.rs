@@ -519,6 +519,67 @@ async fn health(State(d): State<Shared>) -> Json<HealthResponse> {
     })
 }
 
+/// What pand knows about whoever sent this request.
+#[derive(Serialize, ToSchema)]
+pub struct WhoAmI {
+    /// The identity provider this pand is configured with: `off` when there
+    /// is none, otherwise its name (`subtexture`).
+    pub identity: String,
+    /// Who the caller is, when the request carried a token that checked
+    /// out: for `subtexture`, the agent's IRI. Absent when no token was
+    /// sent or nothing on this machine could check it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
+}
+
+/// Every request passes here once, before its handler (goodlux, 2026-11-16).
+/// The configured provider reads the `Authorization` header; the answer is
+/// left on the request for any handler that asks. A token that fails its
+/// check is answered 401 (RFC 6750). Nobody is refused for who they are:
+/// when access rules are decided, this is where they go.
+async fn identify(
+    State(d): State<Shared>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let authorization = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match d.cfg.identity.identify(authorization, now) {
+        Ok(caller) => {
+            req.extensions_mut().insert(super::identity::Seen(caller));
+            next.run(req).await
+        }
+        Err(why) => (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"")],
+            Json(ErrorBody {
+                error: format!(
+                    "the token in the Authorization header was not accepted: {why}. \
+                     Send a current token, or no Authorization header at all."
+                ),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+#[utoipa::path(get, path = "/whoami", tag = "meta", responses((status = 200, body = WhoAmI), (status = 401, body = ErrorBody)))]
+async fn whoami(
+    State(d): State<Shared>,
+    axum::Extension(seen): axum::Extension<super::identity::Seen>,
+) -> Json<WhoAmI> {
+    Json(WhoAmI {
+        identity: d.cfg.identity.name().to_string(),
+        caller: seen.0.map(|c| c.subject),
+    })
+}
+
 #[utoipa::path(get, path = "/stores", tag = "meta", responses((status = 200, body = Vec<StoreInfo>)))]
 async fn stores(State(d): State<Shared>) -> Json<Vec<StoreInfo>> {
     Json(
@@ -2177,10 +2238,10 @@ async fn videoset_remove(
 #[derive(OpenApi)]
 #[openapi(
     info(title = "pand", description = "The Pan daemon: every media store on this machine, one door. This document IS the interface spec."),
-    paths(health, stores, deliver, deliver_to, get_media, get_thumbnail, get_embedding, delete_media, get_facts, get_state, set_fields, unset_fields, query, search, similar_faces, rebuild_index, store_embeddings, store_images_changed, store_sparql_get, store_sparql_post,
+    paths(health, whoami, stores, deliver, deliver_to, get_media, get_thumbnail, get_embedding, delete_media, get_facts, get_state, set_fields, unset_fields, query, search, similar_faces, rebuild_index, store_embeddings, store_images_changed, store_sparql_get, store_sparql_post,
           imagesets, store_imagesets, create_imageset, create_store_imageset, get_imageset, delete_imageset, imageset_add, imageset_remove,
           videosets, store_videosets, create_videoset, create_store_videoset, get_videoset, delete_videoset, videoset_add, videoset_remove, imageset_set, videoset_set, rename_namespace, retype_dates, redo, add_xmp),
-    components(schemas(HealthResponse, StoreInfo, IndexInfo, Delivered, FactsResponse, StageStatus, StateResponse, QueryBody, SearchBody, SearchResponse, Hit, FaceHit, SimilarFacesResponse, IndexRebuildResponse, ErrorBody,
+    components(schemas(HealthResponse, WhoAmI, StoreInfo, IndexInfo, Delivered, FactsResponse, StageStatus, StateResponse, QueryBody, SearchBody, SearchResponse, Hit, FaceHit, SimilarFacesResponse, IndexRebuildResponse, ErrorBody,
                        ImageSetResponse, ImageSetDeleted, ImageSetCreateBody, ImageSetMemberBody, ImageSetSetBody, RenameNamespaceBody, RenameNamespaceResponse, RetypeDatesResponse, RetypedDatesOut, RedoBody, RedoResponse)),
     tags(
         (name = "meta", description = "Daemon + store status"),
@@ -2194,6 +2255,7 @@ pub struct ApiDoc;
 pub fn router(d: Shared) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/whoami", get(whoami))
         .route("/stores", get(stores))
         .route("/media", post(deliver))
         .route("/media/{id}", get(get_media).delete(delete_media))
@@ -2246,6 +2308,7 @@ pub fn router(d: Shared) -> Router {
         )
         .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
         .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(d.clone(), identify))
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(d)
 }

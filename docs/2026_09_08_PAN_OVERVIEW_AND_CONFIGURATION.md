@@ -584,6 +584,44 @@ It is never required and pand never makes one up.
 A title does not replace the id. The id is still the set's address; the
 title is what a person reads.
 
+## Who is calling
+
+Pan does not need to know who is calling it, and by default it does not
+ask. With no `identity:` block in `config.yml`, pand reads no identity from
+any request. That is Pan installed on its own.
+
+To have pand learn who each caller is, name an identity provider
+(2026-11-16):
+
+```yaml
+identity:
+  provider: subtexture
+  # keys: ~/.lex/identity/jwks.json   # the default; where git-lex keeps it
+```
+
+`subtexture` is the one provider built. An agent sends its token in the
+standard header, `Authorization: Bearer <token>`; pand checks the signature
+against the machine's list of agents' public keys and then knows which
+agent is calling. Any other provider name stops pand at start and says so.
+A new provider is added in `src/daemon/identity.rs`, in one place; nothing
+else in pand knows which provider is in use.
+
+What pand does with a request is the same for every provider:
+
+| the request carries | pand |
+|---|---|
+| no `Authorization` header | answers as always; the caller is unknown |
+| a token that checks out | answers as always; the caller is known |
+| a token that fails its check | `401`, `WWW-Authenticate: Bearer error="invalid_token"`, and the reason |
+| a token, but no key list on this machine to check it with | answers as always; the caller is unknown |
+
+`GET /whoami` says which provider is configured and who pand takes the
+caller to be.
+
+Knowing the caller changes nothing else yet. pand refuses nobody for who
+they are and records no author on anything. Which callers may read or
+write which store has not been decided.
+
 A SPARQL query stops when its caller goes away. `/stores/{id}/sparql` runs
 the query on a blocking thread, and when the HTTP connection closes pand
 cancels it at its next step. Before 2026-11-15 an abandoned query ran to
