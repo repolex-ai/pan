@@ -217,6 +217,9 @@ pub struct ImageSetResponse {
     pub id: String,
     pub iri: String,
     pub store: String,
+    /// `pan:title`: the set's one-line name, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub created_date: String,
@@ -251,6 +254,10 @@ pub struct ImageSetCreateBody {
     /// makes a random eight-character id.
     #[serde(default)]
     pub id: Option<String>,
+    /// The set's one-line name (`pan:title`, pan.ttl 0.4.28). Free text, any
+    /// characters, one line. Left out, the set has no title.
+    #[serde(default)]
+    pub title: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
 }
@@ -264,6 +271,9 @@ pub struct ImageSetSetBody {
     /// (`2026-11-04T18:30:00-08:00`). The members are not touched.
     #[serde(default, rename = "createdDate")]
     pub created_date: Option<String>,
+    /// The set's one-line name. An empty string removes it.
+    #[serde(default)]
+    pub title: Option<String>,
     /// The set's free text. An empty string removes it.
     #[serde(default)]
     pub description: Option<String>,
@@ -1545,6 +1555,7 @@ fn imageset_out(
         id: bracket_iri(&p.iri),
         iri: p.iri,
         store: store.entry.id.clone(),
+        title: p.title,
         description: p.description,
         created_date: p.created_date,
         updated_date: p.updated_date,
@@ -1783,9 +1794,19 @@ async fn create_mediaset_in(
         let description = body.description.as_deref();
         // A caller that names the id gets that id (goodlux, 2026-11-13); the
         // same checks as a file arriving with relatedToId=<pan/VideoSet/id>.
-        match body.id.as_deref().map(str::trim).filter(|i| !i.is_empty()) {
+        let title = body.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        if title.is_some_and(|t| t.contains('\n') || t.contains('\r')) {
+            return Err(anyhow::anyhow!(
+                "invalid title: a title is one line. Put longer text in description. Nothing was created."
+            ));
+        }
+        let made = match body.id.as_deref().map(str::trim).filter(|i| !i.is_empty()) {
             Some(id) => s2.pan.mediaset_create_with(kind, id, description),
             None => s2.pan.mediaset_create(kind, description),
+        }?;
+        match title {
+            Some(t) => s2.pan.mediaset_set(kind, &made.id, None, Some(t), None),
+            None => Ok(made),
         }
     })
     .await
@@ -2115,7 +2136,13 @@ async fn set_mediaset(
     let (s2, id2) = (store.clone(), id.clone());
     tokio::task::spawn_blocking(move || {
         s2.pan
-            .mediaset_set(kind, &id2, body.created_date.as_deref(), body.description.as_deref())
+            .mediaset_set(
+                kind,
+                &id2,
+                body.created_date.as_deref(),
+                body.title.as_deref(),
+                body.description.as_deref(),
+            )
     })
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?

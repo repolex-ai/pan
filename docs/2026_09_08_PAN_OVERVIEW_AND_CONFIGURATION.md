@@ -565,6 +565,25 @@ date is RFC3339 with a zone and says when the grouping was made; the
 members are not touched and the id does not change. An empty description
 removes it. Any other key is refused.
 
+## Titles
+
+Since pan.ttl 0.4.28 (2026-11-16) anything Pan stores can carry a title:
+one short line of text, any characters, naming the thing for a person. It
+is `pan:title`, Pan's spelling of the base ontology's `subtexture:title`.
+It is never required and pand never makes one up.
+
+- On an image or a video: `pan set '<pan/Image/id>' title="Low tide, north
+  jetty"`, or `title` in the body of `POST /media/{id}/set`. It is written
+  into the file's XMP like every other field.
+- On a set: `title` in the body of `POST /imagesets` and `POST /videosets`
+  when the set is made, or later with `pan imageset set '<pan/ImageSet/id>'
+  title="..."` and `POST /imagesets/{id}/set` (the same under `videoset`).
+  An empty title removes it. A set's title is one line; a line break is
+  refused. `pan imageset list` shows a titled set as `title | description`.
+
+A title does not replace the id. The id is still the set's address; the
+title is what a person reads.
+
 A SPARQL query stops when its caller goes away. `/stores/{id}/sparql` runs
 the query on a blocking thread, and when the HTTP connection closes pand
 cancels it at its next step. Before 2026-11-15 an abandoned query ran to

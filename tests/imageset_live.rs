@@ -217,9 +217,31 @@ fn imagesets_work_through_a_running_pand_and_survive_a_restart() {
         assert_eq!(changed["id"], "<pan/ImageSet/20261113-portraits>");
         let err = home.pan(&["imageset", "set", &named, "createdDate=last tuesday"]).unwrap_err();
         assert!(err.contains("400") && err.contains("Nothing was changed"), "{err}");
-        let err = home.pan(&["imageset", "set", &named, "title=x"]).unwrap_err();
-        assert!(err.contains("title"), "{err}");
+        let err = home.pan(&["imageset", "set", &named, "name=x"]).unwrap_err();
+        assert!(err.contains("name"), "{err}");
         assert_eq!(show(&home, &named)["created_date"], "2026-11-04T18:30:00-08:00");
+
+        // A title is one line of any text, the set's name for a person; the
+        // id stays what it was (goodlux, 2026-11-16; pan.ttl 0.4.28).
+        assert!(show(&home, &named).get("title").is_none(), "no title until one is given");
+        home.pan(&["imageset", "set", &named, "title=Portraits: chalk & charcoal, take 2"])
+            .unwrap();
+        let titled = show(&home, &named);
+        assert_eq!(titled["title"], "Portraits: chalk & charcoal, take 2");
+        assert_eq!(titled["description"], "portraits, first pass");
+        assert_eq!(titled["created_date"], "2026-11-04T18:30:00-08:00");
+        let list_a = home.pan(&["imageset", "list"]).unwrap();
+        assert!(
+            list_a.contains("Portraits: chalk & charcoal, take 2 | portraits, first pass"),
+            "{list_a}"
+        );
+        let file = std::fs::read_to_string(
+            home.path().join("alpha/_ignore/ImageSet/20261113-portraits.nq"),
+        )
+        .unwrap();
+        assert!(file.contains("ontology/pan/title> \"Portraits: chalk & charcoal, take 2\""), "{file}");
+        let err = home.pan(&["imageset", "set", &named, "title=two\nlines"]).unwrap_err();
+        assert!(err.contains("400") && err.contains("one line"), "{err}");
 
         // List: each store lists its own set and not the other's.
         let list_a = home.pan(&["imageset", "list"]).unwrap();
@@ -264,6 +286,11 @@ fn imagesets_work_through_a_running_pand_and_survive_a_restart() {
     // back from ImageSet/*.nq, the memberships are still in the graph and in
     // each image's own XMP.
     let _pand = Live::start(&home);
+    // The title comes back from the set's file like everything else.
+    assert_eq!(
+        show(&home, "<pan/ImageSet/20261113-portraits>")["title"],
+        "Portraits: chalk & charcoal, take 2"
+    );
     let after = show(&home, &set_a);
     assert_eq!(after["description"], "lora candidates");
     assert_eq!(members(&after), vec![a2.clone()]);

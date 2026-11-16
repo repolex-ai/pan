@@ -63,10 +63,11 @@ fn usage() -> ! {
                <pan/ImageSet/<id>>: letters, digits, - and _, not already a\n      \
                media id or a set. Without one the set gets a random id. The\n      \
                store id, when given, comes first.\n  \
-           pan imageset set    <pan/ImageSet/id> createdDate=<date> description=\"<text>\"\n      \
-               Change a set's date or description, either or both. The date is\n      \
-               RFC3339 with a zone (2026-11-04T18:30:00-08:00); the images in the\n      \
-               set are not touched.\n  \
+           pan imageset set    <pan/ImageSet/id> title=\"<text>\" createdDate=<date> description=\"<text>\"\n      \
+               Change a set's title, date or description, any of them. A title\n      \
+               is one line of any text; title= with nothing after it removes it.\n      \
+               The date is RFC3339 with a zone (2026-11-04T18:30:00-08:00); the\n      \
+               images in the set are not touched.\n  \
            pan imageset list   [<user-id>]\n      \
                The sets in one store; the default store when none is named.\n  \
            pan imageset show   <pan/ImageSet/id>\n      \
@@ -388,20 +389,28 @@ fn main() -> Result<()> {
                     };
                     let v = check(c.get(url).send().map_err(not_running)?)?;
                     for s in v.as_array().into_iter().flatten() {
+                        // A set with a title shows it ahead of the
+                        // description; one without prints as before.
+                        let description = s.get("description").and_then(|x| x.as_str()).unwrap_or("");
+                        let text = match s.get("title").and_then(|x| x.as_str()) {
+                            Some(t) if description.is_empty() => t.to_string(),
+                            Some(t) => format!("{t} | {description}"),
+                            None => description.to_string(),
+                        };
                         println!(
                             "{}  {}  {}",
                             s.get("id").and_then(|x| x.as_str()).unwrap_or("?"),
                             s.get("created_date")
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("?"),
-                            s.get("description").and_then(|x| x.as_str()).unwrap_or(""),
+                            text,
                         );
                     }
                     Ok(())
                 }
                 ("set", [set, pairs @ ..]) if !pairs.is_empty() => {
-                    // createdDate= and description=, the two facts of a set a
-                    // person may change (goodlux, 2026-11-15).
+                    // createdDate=, title= and description=, the facts of a
+                    // set a person may change (goodlux, 2026-11-15, -16).
                     let mut body = serde_json::Map::new();
                     for pair in pairs {
                         let Some((k, v)) = pair.split_once('=') else {

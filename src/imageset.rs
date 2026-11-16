@@ -85,6 +85,10 @@ pub struct MediaSet {
     pub id: String,
     /// `https://repolex.ai/pan/<Class>/<id>` — the identity (`pan:id`).
     pub iri: String,
+    /// `pan:title`: one short line naming the set (pan.ttl 0.4.28). At most
+    /// one; absent until someone gives it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// `pan:description`, in the file and in the graph alike.
     /// At most one.
     pub description: Option<String>,
@@ -155,6 +159,14 @@ fn mediaset_quads(p: &MediaSet) -> Result<Vec<Quad>> {
             crate::config::pan_graph(),
         ));
     }
+    if let Some(t) = &p.title {
+        quads.push(Quad::new(
+            node.clone(),
+            pan_iri("title"),
+            Literal::new_simple_literal(t),
+            crate::config::pan_graph(),
+        ));
+    }
     if let Some(d) = &p.description {
         quads.push(Quad::new(
             node,
@@ -202,6 +214,7 @@ pub fn read_mediaset_file(kind: &SetKind, text: &str) -> Result<MediaSet> {
     let mut created_date = None;
     let mut updated_date = None;
     let mut description = None;
+    let mut title = None;
     let mut typed = false;
     for q in &quads {
         if q.subject != id_quad.subject {
@@ -221,6 +234,7 @@ pub fn read_mediaset_file(kind: &SetKind, text: &str) -> Result<MediaSet> {
             (Term::Literal(l), Some("createdDate")) => created_date = Some(l.value().to_string()),
             (Term::Literal(l), Some("updatedDate")) => updated_date = Some(l.value().to_string()),
             (Term::Literal(l), Some("description")) => description = Some(l.value().to_string()),
+            (Term::Literal(l), Some("title")) => title = Some(l.value().to_string()),
             _ => {
                 return Err(anyhow!(
                     "{noun} file says something a set does not carry: {q}"
@@ -237,6 +251,7 @@ pub fn read_mediaset_file(kind: &SetKind, text: &str) -> Result<MediaSet> {
         class: kind.class.to_string(),
         id,
         iri: node.as_str().to_string(),
+        title,
         description,
         created_date,
         updated_date,
@@ -383,6 +398,7 @@ impl Pan {
             class: kind.class.to_string(),
             iri: mediaset_iri(kind, id)?.into_string(),
             id: id.to_string(),
+            title: None,
             description,
             updated_date: Some(created_date.clone()),
             created_date,
@@ -485,14 +501,15 @@ impl Pan {
         kind: &SetKind,
         id: &str,
         created_date: Option<&str>,
+        title: Option<&str>,
         description: Option<&str>,
     ) -> Result<MediaSet> {
         let Some(mut p) = self.mediaset_get(kind, id)? else {
             return Err(anyhow!("{} not found: {id}", kind.noun));
         };
-        if created_date.is_none() && description.is_none() {
+        if created_date.is_none() && title.is_none() && description.is_none() {
             return Err(anyhow!(
-                "nothing to set on {} {id}: give createdDate, description or both. Nothing was changed.",
+                "nothing to set on {} {id}: give createdDate, title or description. Nothing was changed.",
                 kind.noun
             ));
         }
@@ -503,6 +520,14 @@ impl Pan {
                 )
             })?;
             p.created_date = d.to_string();
+        }
+        if let Some(t) = title.map(str::trim) {
+            if t.contains('\n') || t.contains('\r') {
+                return Err(anyhow!(
+                    "invalid title: a title is one line. Put longer text in description. Nothing was changed."
+                ));
+            }
+            p.title = (!t.is_empty()).then(|| t.to_string());
         }
         if let Some(d) = description.map(str::trim) {
             p.description = (!d.is_empty()).then(|| d.to_string());
@@ -530,6 +555,7 @@ impl Pan {
         let mut created_date = None;
         let mut updated_date = None;
         let mut description = None;
+        let mut title = None;
         for q in self.store.quads_for_pattern(
             Some(node.into()),
             None,
@@ -545,6 +571,7 @@ impl Pan {
                 Some("createdDate") => created_date = Some(value),
                 Some("updatedDate") => updated_date = Some(value),
                 Some("description") => description = Some(value),
+                Some("title") => title = Some(value),
                 _ => {}
             }
         }
@@ -555,6 +582,7 @@ impl Pan {
             class: kind.class.to_string(),
             id: bare_id(node.as_str()),
             iri: node.as_str().to_string(),
+            title,
             description,
             created_date,
             updated_date,
@@ -826,6 +854,7 @@ mod tests {
             class: "ImageSet".into(),
             id: "abcd2345".into(),
             iri: format!("{PAN_MEDIA_NS}ImageSet/abcd2345"),
+            title: None,
             description: Some("portraits & <tests>".into()),
             created_date: "2026-09-16T12:00:00-07:00".into(),
             updated_date: Some("2026-09-16T12:00:00-07:00".into()),

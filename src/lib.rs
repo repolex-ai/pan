@@ -668,14 +668,18 @@ fn declared_datatype_properties() -> Vec<(String, String, String)> {
 pub fn settable_fields() -> Vec<SettableField> {
     declared_datatype_properties()
         .into_iter()
-        // Every property declared on an image or on any media, plus the one
-        // person-written field declared on the shared parent pan:Node:
+        // Every property declared on an image or on any media, plus the two
+        // person-written fields declared on the shared parent pan:Node:
         // pan:description, the place to say something about a Thing in your
-        // own words (goodlux, 2026-11-10; pan.ttl 0.4.23). The other
+        // own words (goodlux, 2026-11-10; pan.ttl 0.4.23), and pan:title,
+        // its one-line name (goodlux, 2026-11-16; pan.ttl 0.4.28). The other
         // pan:Node properties (model, producedDate, width, …) are pand's,
         // and so are the pan:Video ones (duration, frameRate).
         .filter(|(local, domain, _)| {
-            domain == "pan:Media" || domain == "pan:Image" || local == "description"
+            domain == "pan:Media"
+                || domain == "pan:Image"
+                || local == "description"
+                || local == "title"
         })
         .map(|(local, _, range)| SettableField { local, range })
         .collect()
@@ -982,6 +986,7 @@ mod ontology_copy_tests {
             ("updatedDate", "updatedDate"),
             ("relatedToId", "relatedToId"),
             ("description", "description"),
+            ("title", "title"),
         ] {
             assert!(
                 ask(&format!(
@@ -1096,6 +1101,7 @@ mod perception_tests {
             "mediaCreatedDate",
             "mediaPath",
             "description",
+            "title",
         ] {
             assert!(
                 names.contains(&expected.to_string()),
@@ -4685,6 +4691,20 @@ mod updated_date_tests {
         pan.set_fields(&a.id, &fields).unwrap();
         assert_eq!(fact(&pan, &a.id, "description").as_deref(), Some("a few words about it"));
         assert!(file_text(&pan, &a.id).contains("<pan:description>a few words about it</pan:description>"));
+    }
+
+    #[test]
+    fn a_title_set_by_hand_lands_in_the_graph_and_the_file() {
+        // pan:title, the second person-written field on pan:Node (goodlux,
+        // 2026-11-16; pan.ttl 0.4.28). Never required: a new image has none.
+        let dir = tempfile::tempdir().unwrap();
+        let pan = Pan::open(dir.path()).unwrap();
+        let a = pan.put(&tiny_png(5), Some("image/png")).unwrap();
+        assert_eq!(fact(&pan, &a.id, "title"), None);
+        let fields = vec![("title".to_string(), serde_json::json!("Low tide, north jetty"))];
+        pan.set_fields(&a.id, &fields).unwrap();
+        assert_eq!(fact(&pan, &a.id, "title").as_deref(), Some("Low tide, north jetty"));
+        assert!(file_text(&pan, &a.id).contains("<pan:title>Low tide, north jetty</pan:title>"));
     }
 
     #[test]
