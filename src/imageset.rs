@@ -473,6 +473,51 @@ impl Pan {
         }
     }
 
+    /// Change what a set says about itself: its creation date, its
+    /// description, or both (goodlux, 2026-11-15: a set is a flexible
+    /// grouping, and the date it shows is a person's to correct, as when a
+    /// set is made again under a better id and should keep the day the work
+    /// was done). The members are not touched. `created_date` must be an
+    /// RFC3339 date with a zone; an empty `description` removes it. The
+    /// file is rewritten first, then the node; `updatedDate` moves to now.
+    pub fn mediaset_set(
+        &self,
+        kind: &SetKind,
+        id: &str,
+        created_date: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<MediaSet> {
+        let Some(mut p) = self.mediaset_get(kind, id)? else {
+            return Err(anyhow!("{} not found: {id}", kind.noun));
+        };
+        if created_date.is_none() && description.is_none() {
+            return Err(anyhow!(
+                "nothing to set on {} {id}: give createdDate, description or both. Nothing was changed.",
+                kind.noun
+            ));
+        }
+        if let Some(d) = created_date.map(str::trim) {
+            chrono::DateTime::parse_from_rfc3339(d).map_err(|e| {
+                anyhow!(
+                    "invalid createdDate {d:?}: not an RFC3339 date with a zone, like 2026-11-04T18:30:00-08:00 ({e}). Nothing was changed."
+                )
+            })?;
+            p.created_date = d.to_string();
+        }
+        if let Some(d) = description.map(str::trim) {
+            p.description = (!d.is_empty()).then(|| d.to_string());
+        }
+        p.updated_date = Some(now_local());
+        let path = self.mediaset_file(kind, &p.id);
+        let before = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        write_atomic(&path, build_mediaset_file(&p)?.as_bytes())?;
+        if let Err(e) = self.write_mediaset_node(&p) {
+            let _ = write_atomic(&path, &before);
+            return Err(e);
+        }
+        Ok(p)
+    }
+
     pub fn imageset_get(&self, id: &str) -> Result<Option<MediaSet>> {
         self.mediaset_get(&IMAGESET, id)
     }

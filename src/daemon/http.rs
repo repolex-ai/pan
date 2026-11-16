@@ -255,6 +255,20 @@ pub struct ImageSetCreateBody {
     pub description: Option<String>,
 }
 
+/// `POST /imagesets/{id}/set` and `/videosets/{id}/set`: the facts of a set a
+/// person may change. Keys are the property names, as on `/media/{id}/set`.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImageSetSetBody {
+    /// When the grouping was made, RFC3339 with a zone
+    /// (`2026-11-04T18:30:00-08:00`). The members are not touched.
+    #[serde(default, rename = "createdDate")]
+    pub created_date: Option<String>,
+    /// The set's free text. An empty string removes it.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
 #[derive(Deserialize, ToSchema)]
 pub struct ImageSetMemberBody {
     /// `<pan/Image/x>`, the full IRI, or the bare id.
@@ -1204,8 +1218,29 @@ async fn run_sparql(d: &Daemon, id: &str, sparql: &str) -> Result<Response, ApiE
     let store = d
         .store(id)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown store: {id}")))?;
-    let results = store.pan.query(sparql).map_err(map_err)?;
-    serialize_results(results)
+    // The query runs on a blocking thread and this handler waits for it.
+    // When the caller goes away the server drops this handler, the guard
+    // drops with it, and the query stops at its next step (goodlux,
+    // 2026-11-15). The query used to run on the handler's own thread, where
+    // nothing could stop it and it held one of the server's workers.
+    let stop = oxigraph::sparql::CancellationToken::new();
+    let _guard = CancelOnDrop(stop.clone());
+    let sparql = sparql.to_string();
+    tokio::task::spawn_blocking(move || {
+        let results = store.pan.query_until(&sparql, stop).map_err(map_err)?;
+        serialize_results(results)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+/// Cancels a query when the handler waiting on it is dropped.
+struct CancelOnDrop(oxigraph::sparql::CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 fn serialize_results(results: crate::QueryResults) -> Result<Response, ApiError> {
@@ -2048,6 +2083,46 @@ async fn delete_videoset(
     delete_mediaset(&d, &crate::imageset::VIDEOSET, &given).await
 }
 
+#[utoipa::path(post, path = "/imagesets/{id}/set", tag = "imageset", params(("id" = String, Path, description = "<pan/ImageSet/x>, full IRI, or bare id")),
+    request_body(content = ImageSetSetBody, description = "createdDate, description, or both"),
+    responses((status = 200, body = ImageSetResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
+async fn imageset_set(
+    State(d): State<Shared>,
+    AxPath(given): AxPath<String>,
+    Json(body): Json<ImageSetSetBody>,
+) -> Result<Json<ImageSetResponse>, ApiError> {
+    set_mediaset(&d, &crate::imageset::IMAGESET, &given, body).await
+}
+
+#[utoipa::path(post, path = "/videosets/{id}/set", tag = "imageset", params(("id" = String, Path, description = "<pan/VideoSet/x>, full IRI, or bare id")),
+    request_body(content = ImageSetSetBody, description = "createdDate, description, or both"),
+    responses((status = 200, body = ImageSetResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
+async fn videoset_set(
+    State(d): State<Shared>,
+    AxPath(given): AxPath<String>,
+    Json(body): Json<ImageSetSetBody>,
+) -> Result<Json<ImageSetResponse>, ApiError> {
+    set_mediaset(&d, &crate::imageset::VIDEOSET, &given, body).await
+}
+
+async fn set_mediaset(
+    d: &Daemon,
+    kind: &'static crate::imageset::SetKind,
+    given: &str,
+    body: ImageSetSetBody,
+) -> Result<Json<ImageSetResponse>, ApiError> {
+    let (store, id) = locate_mediaset(d, kind, given)?;
+    let (s2, id2) = (store.clone(), id.clone());
+    tokio::task::spawn_blocking(move || {
+        s2.pan
+            .mediaset_set(kind, &id2, body.created_date.as_deref(), body.description.as_deref())
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(map_err)?;
+    mediaset_response(&store, kind, &id).map(Json)
+}
+
 #[utoipa::path(post, path = "/videosets/{id}/add", tag = "imageset", params(("id" = String, Path)),
     request_body(content = ImageSetMemberBody, description = "The video to put in the set; an image is refused"),
     responses((status = 200, body = ImageSetResponse), (status = 404, body = ErrorBody)))]
@@ -2077,9 +2152,9 @@ async fn videoset_remove(
     info(title = "pand", description = "The Pan daemon: every media store on this machine, one door. This document IS the interface spec."),
     paths(health, stores, deliver, deliver_to, get_media, get_thumbnail, get_embedding, delete_media, get_facts, get_state, set_fields, unset_fields, query, search, similar_faces, rebuild_index, store_embeddings, store_images_changed, store_sparql_get, store_sparql_post,
           imagesets, store_imagesets, create_imageset, create_store_imageset, get_imageset, delete_imageset, imageset_add, imageset_remove,
-          videosets, store_videosets, create_videoset, create_store_videoset, get_videoset, delete_videoset, videoset_add, videoset_remove, rename_namespace, retype_dates, redo, add_xmp),
+          videosets, store_videosets, create_videoset, create_store_videoset, get_videoset, delete_videoset, videoset_add, videoset_remove, imageset_set, videoset_set, rename_namespace, retype_dates, redo, add_xmp),
     components(schemas(HealthResponse, StoreInfo, IndexInfo, Delivered, FactsResponse, StageStatus, StateResponse, QueryBody, SearchBody, SearchResponse, Hit, FaceHit, SimilarFacesResponse, IndexRebuildResponse, ErrorBody,
-                       ImageSetResponse, ImageSetDeleted, ImageSetCreateBody, ImageSetMemberBody, RenameNamespaceBody, RenameNamespaceResponse, RetypeDatesResponse, RetypedDatesOut, RedoBody, RedoResponse)),
+                       ImageSetResponse, ImageSetDeleted, ImageSetCreateBody, ImageSetMemberBody, ImageSetSetBody, RenameNamespaceBody, RenameNamespaceResponse, RetypeDatesResponse, RetypedDatesOut, RedoBody, RedoResponse)),
     tags(
         (name = "meta", description = "Daemon + store status"),
         (name = "media", description = "Deliver, read, describe, delete"),
@@ -2109,10 +2184,12 @@ pub fn router(d: Shared) -> Router {
         .route("/imagesets", get(imagesets).post(create_imageset))
         .route("/imagesets/{id}", get(get_imageset).delete(delete_imageset))
         .route("/imagesets/{id}/add", post(imageset_add))
+        .route("/imagesets/{id}/set", post(imageset_set))
         .route("/imagesets/{id}/remove", post(imageset_remove))
         .route("/videosets", get(videosets).post(create_videoset))
         .route("/videosets/{id}", get(get_videoset).delete(delete_videoset))
         .route("/videosets/{id}/add", post(videoset_add))
+        .route("/videosets/{id}/set", post(videoset_set))
         .route("/videosets/{id}/remove", post(videoset_remove))
         .route(
             "/stores/{id}/imagesets",

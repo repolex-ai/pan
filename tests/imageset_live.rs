@@ -206,6 +206,21 @@ fn imagesets_work_through_a_running_pand_and_survive_a_restart() {
             std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
         assert!(text.contains("lora candidates"), "{text}");
 
+        // A set's date and description are a person's to change; the id
+        // and the members stay (goodlux, 2026-11-15).
+        let changed = home
+            .pan(&["imageset", "set", &named, "createdDate=2026-11-04T18:30:00-08:00", "description=portraits, first pass"])
+            .unwrap();
+        let changed: serde_json::Value = serde_json::from_str(&changed).unwrap();
+        assert_eq!(changed["created_date"], "2026-11-04T18:30:00-08:00");
+        assert_eq!(changed["description"], "portraits, first pass");
+        assert_eq!(changed["id"], "<pan/ImageSet/20261113-portraits>");
+        let err = home.pan(&["imageset", "set", &named, "createdDate=last tuesday"]).unwrap_err();
+        assert!(err.contains("400") && err.contains("Nothing was changed"), "{err}");
+        let err = home.pan(&["imageset", "set", &named, "title=x"]).unwrap_err();
+        assert!(err.contains("title"), "{err}");
+        assert_eq!(show(&home, &named)["created_date"], "2026-11-04T18:30:00-08:00");
+
         // List: each store lists its own set and not the other's.
         let list_a = home.pan(&["imageset", "list"]).unwrap();
         let list_b = home.pan(&["imageset", "list", "bbbbbb"]).unwrap();

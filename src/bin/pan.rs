@@ -63,6 +63,10 @@ fn usage() -> ! {
                <pan/ImageSet/<id>>: letters, digits, - and _, not already a\n      \
                media id or a set. Without one the set gets a random id. The\n      \
                store id, when given, comes first.\n  \
+           pan imageset set    <pan/ImageSet/id> createdDate=<date> description=\"<text>\"\n      \
+               Change a set's date or description, either or both. The date is\n      \
+               RFC3339 with a zone (2026-11-04T18:30:00-08:00); the images in the\n      \
+               set are not touched.\n  \
            pan imageset list   [<user-id>]\n      \
                The sets in one store; the default store when none is named.\n  \
            pan imageset show   <pan/ImageSet/id>\n      \
@@ -74,8 +78,8 @@ fn usage() -> ! {
                Destroy a set: every image loses its link to it and the set is\n      \
                gone for good. Says what it will do and asks for the set id back\n      \
                before doing it.\n  \
-           pan videoset create|list|show|add|remove|delete …\n      \
-               The same six commands for sets of videos (<pan/VideoSet/id>): the\n      \
+           pan videoset create|set|list|show|add|remove|delete …\n      \
+               The same seven commands for sets of videos (<pan/VideoSet/id>): the\n      \
                clips of one film, say. A VideoSet takes videos only, an ImageSet\n      \
                images only.\n\n\
          pand must be running (start it with: pand). Config: {}",
@@ -393,6 +397,25 @@ fn main() -> Result<()> {
                             s.get("description").and_then(|x| x.as_str()).unwrap_or(""),
                         );
                     }
+                    Ok(())
+                }
+                ("set", [set, pairs @ ..]) if !pairs.is_empty() => {
+                    // createdDate= and description=, the two facts of a set a
+                    // person may change (goodlux, 2026-11-15).
+                    let mut body = serde_json::Map::new();
+                    for pair in pairs {
+                        let Some((k, v)) = pair.split_once('=') else {
+                            bail!("expected key=value, got {pair} (example: createdDate=2026-11-04T18:30:00-08:00)");
+                        };
+                        body.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+                    }
+                    let v = check(
+                        c.post(format!("{base}/{plural}/{}/set", encode_id(set)))
+                            .json(&body)
+                            .send()
+                            .map_err(not_running)?,
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&v)?);
                     Ok(())
                 }
                 ("show", [id]) => {

@@ -3580,12 +3580,40 @@ impl Pan {
             .map_err(|e| anyhow!("SPARQL error: {e}"))
     }
 
+    /// `query`, for a caller who may stop waiting: when `stop` is cancelled
+    /// the evaluation ends at its next step with an error instead of running
+    /// on. pand cancels it when the HTTP caller goes away (goodlux,
+    /// 2026-11-15: a query nobody is waiting for is dropped). Before this a
+    /// query abandoned at a client timeout was evaluated to the end, however
+    /// long that took; one ran for two days and held a restart open.
+    pub fn query_until(
+        &self,
+        sparql: &str,
+        stop: oxigraph::sparql::CancellationToken,
+    ) -> Result<QueryResults<'_>> {
+        let prologue = self.prefix_prologue();
+        self.run_query_with(&format!("{prologue}{sparql}"), Some(stop))
+            .map_err(|e| anyhow!("SPARQL error: {e}"))
+    }
+
     /// Evaluate a query whose plain patterns read Pan's named graph. Every
     /// fact pand writes is in that one graph (goodlux, 2026-09-18), so a
     /// query with no GRAPH clause must see it; `GRAPH <pan/NamedGraph/pan>`
     /// works as well, for a caller that names it.
     fn run_query(&self, full: &str) -> Result<QueryResults<'_>> {
-        let mut prepared = SparqlEvaluator::new()
+        self.run_query_with(full, None)
+    }
+
+    fn run_query_with(
+        &self,
+        full: &str,
+        stop: Option<oxigraph::sparql::CancellationToken>,
+    ) -> Result<QueryResults<'_>> {
+        let mut evaluator = SparqlEvaluator::new();
+        if let Some(stop) = stop {
+            evaluator = evaluator.with_cancellation_token(stop);
+        }
+        let mut prepared = evaluator
             .parse_query(full)
             .map_err(|e| anyhow!("{e}"))?;
         prepared
@@ -4463,6 +4491,28 @@ mod add_xmp_tests {
         let QueryResults::Solutions(sols) = pan.query(&q).unwrap() else { panic!() };
         let order: Vec<String> = sols.map(|s| term_str(s.unwrap().get("s").unwrap())).collect();
         assert_eq!(order, vec![old.iri.clone(), a.iri.clone()]);
+    }
+
+    #[test]
+    fn a_query_whose_caller_is_gone_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let pan = Pan::open(dir.path()).unwrap();
+        pan.put(&tiny_png(), Some("image/png")).unwrap();
+        let stop = oxigraph::sparql::CancellationToken::new();
+        stop.cancel();
+        let ran = pan
+            .query_until("SELECT * WHERE { ?s ?p ?o . ?a ?b ?c }", stop)
+            .and_then(|r| match r {
+                QueryResults::Solutions(sols) => sols
+                    .map(|s| s.map(|_| ()).map_err(|e| anyhow!("{e}")))
+                    .collect::<Result<Vec<()>>>(),
+                _ => Ok(vec![]),
+            });
+        let e = ran.unwrap_err().to_string();
+        assert!(e.to_lowercase().contains("cancel"), "{e}");
+        // The same query, nobody cancelling, runs.
+        let ok = oxigraph::sparql::CancellationToken::new();
+        assert!(pan.query_until("ASK { ?s ?p ?o }", ok).is_ok());
     }
 
     #[test]

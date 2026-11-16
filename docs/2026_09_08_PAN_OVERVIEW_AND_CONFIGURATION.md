@@ -552,3 +552,19 @@ before is brought into line with `POST /stores/{id}/retype-dates`, which
 changes the graph only, reports per property how many values it retyped,
 and names any value that is not an RFC3339 date with a zone instead of
 touching it.
+
+## Changing a set, and queries nobody waits for
+
+A set's creation date and description can be changed after it is made
+(goodlux, 2026-11-15): `pan imageset set '<pan/ImageSet/id>'
+createdDate=2026-11-04T18:30:00-08:00 description="..."`, the same under
+`pan videoset`, or `POST /imagesets/{id}/set` and `/videosets/{id}/set`
+with `{"createdDate": "...", "description": "..."}`, either key or both. The
+date is RFC3339 with a zone and says when the grouping was made; the
+members are not touched and the id does not change. An empty description
+removes it. Any other key is refused.
+
+A SPARQL query stops when its caller goes away. `/stores/{id}/sparql` runs
+the query on a blocking thread, and when the HTTP connection closes pand
+cancels it at its next step. Before 2026-11-15 an abandoned query ran to
+its end, and one held a restart open for minutes.
