@@ -76,6 +76,9 @@ pub use layout::PanLayout;
 
 /// The Pan base ontology, shipped with the binary; NOT loaded into the media graph.
 pub const PAN_ONTOLOGY_TTL: &str = include_str!("../ontology/pan.ttl");
+/// The base ontology pan.ttl stands on, shipped with every Pan install
+/// (goodlux, 2026-11-16): pan.ttl names subtexture: and nothing else.
+pub const SUBTEXTURE_ONTOLOGY_TTL: &str = include_str!("../ontology/subtexture.ttl");
 
 /// The `owl:versionInfo` of the compiled-in ontology ("0.3.5"), or "?" if the
 /// header ever loses it.
@@ -96,6 +99,8 @@ pub fn write_ontology_copy(dir: &Path) -> Result<PathBuf> {
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let path = dir.join("pan.ttl");
     write_atomic(&path, PAN_ONTOLOGY_TTL.as_bytes())?;
+    // The base goes beside it: pan.ttl cannot be read without its parent.
+    write_atomic(&dir.join("subtexture.ttl"), SUBTEXTURE_ONTOLOGY_TTL.as_bytes())?;
     Ok(path)
 }
 
@@ -930,7 +935,64 @@ mod ontology_copy_tests {
         assert_eq!(path, dir.join("ontology").join("pan.ttl"));
         assert_eq!(fs::read_to_string(&path).unwrap(), PAN_ONTOLOGY_TTL);
         assert!(!ontology_version().is_empty() && ontology_version() != "?");
+        // The base it stands on is written beside it.
+        assert_eq!(
+            fs::read_to_string(dir.join("ontology").join("subtexture.ttl")).unwrap(),
+            SUBTEXTURE_ONTOLOGY_TTL
+        );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Pan's one parent is the base (goodlux, 2026-11-16). Both files parse,
+    /// no statement in either names another application's ontology, and
+    /// every base property pan.ttl bridges to is declared in the base.
+    #[test]
+    fn pan_ttl_names_the_base_and_no_other_application() {
+        use oxigraph::io::{RdfFormat, RdfParser};
+        let store = oxigraph::store::Store::new().unwrap();
+        for ttl in [PAN_ONTOLOGY_TTL, SUBTEXTURE_ONTOLOGY_TTL] {
+            store
+                .load_from_reader(RdfParser::from_format(RdfFormat::Turtle), ttl.as_bytes())
+                .unwrap();
+        }
+        for q in store.iter() {
+            let q = q.unwrap().to_string();
+            for other in ["ontology/git-lex/", "ontology/ravel/", "ontology/copia/"] {
+                assert!(!q.contains(other), "{q}");
+            }
+        }
+        let ask = |sparql: &str| match oxigraph::sparql::SparqlEvaluator::new()
+            .parse_query(sparql)
+            .unwrap()
+            .on_store(&store)
+            .execute()
+            .unwrap()
+        {
+            oxigraph::sparql::QueryResults::Boolean(b) => b,
+            _ => unreachable!(),
+        };
+        let pre = "PREFIX pan: <https://repolex.ai/ontology/pan/> \
+                   PREFIX s: <https://repolex.ai/ontology/subtexture/> \
+                   PREFIX owl: <http://www.w3.org/2002/07/owl#> \
+                   PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
+        assert!(ask(&format!("{pre} ASK {{ pan:Node rdfs:subClassOf s:Thing }}")));
+        for (pan, base) in [
+            ("id", "id"),
+            ("createdDate", "createdDate"),
+            ("updatedDate", "updatedDate"),
+            ("relatedToId", "relatedToId"),
+            ("description", "description"),
+        ] {
+            assert!(
+                ask(&format!(
+                    "{pre} ASK {{ pan:{pan} owl:equivalentProperty s:{base} . s:{base} rdfs:domain s:Thing }}"
+                )),
+                "pan:{pan}"
+            );
+        }
+        assert!(!ask(&format!(
+            "{pre} ASK {{ ?p owl:equivalentProperty ?b FILTER(!STRSTARTS(STR(?b), STR(s:))) }}"
+        )));
     }
 }
 

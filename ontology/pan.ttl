@@ -1,5 +1,4 @@
 @prefix pan:     <https://repolex.ai/ontology/pan/> .
-@prefix git-lex: <https://repolex.ai/ontology/git-lex/> .
 @prefix subtexture: <https://repolex.ai/ontology/subtexture/> .
 @prefix owl:     <http://www.w3.org/2002/07/owl#> .
 @prefix rdfs:    <http://www.w3.org/2000/01/rdf-schema#> .
@@ -8,10 +7,10 @@
 <https://repolex.ai/ontology/pan> a owl:Ontology ;
     rdfs:label "Pan media store ontology" ;
     rdfs:comment "Identity, location, timing and model-derived enrichment facts Pan records for stored media." ;
-    owl:versionInfo "0.4.26" .
+    owl:versionInfo "0.4.27" .
 
 pan:Node a owl:Class ;
-    rdfs:subClassOf subtexture:Thing , git-lex:Thing ;
+    rdfs:subClassOf subtexture:Thing ;
     rdfs:label "Node" ;
     rdfs:comment "Abstract root entity for the Pan media store; sits under subtexture:Thing." .
 
@@ -215,20 +214,21 @@ pan:sceneSubjectOrientation a owl:DatatypeProperty ;
     rdfs:range xsd:string .
 
 pan:id a owl:ObjectProperty ;
-    owl:equivalentProperty subtexture:id , git-lex:id ;
+    owl:equivalentProperty subtexture:id ;
     rdfs:label "id" ;
-    rdfs:comment "Which Thing this node IS, written <pan/Class/id>; the file spelling of git-lex:id. On media and on every record and reference. Never write the bare token." ;
+    rdfs:comment "Which Thing this node IS, written <pan/Class/id>; Pan's spelling of subtexture:id. On media and on every record and reference. Never write the bare token." ;
     rdfs:domain pan:Node ;
-    rdfs:range git-lex:Thing .
+    rdfs:range subtexture:Thing .
 
 pan:createdDate a owl:DatatypeProperty ;
-    owl:equivalentProperty subtexture:createdDate , git-lex:createdDate ;
+    owl:equivalentProperty subtexture:createdDate ;
     rdfs:label "created date" ;
-    rdfs:comment "When the Pan record was created, RFC3339 system local time; the file spelling of git-lex:createdDate. Not when the media was made; that is pan:mediaCreatedDate." ;
+    rdfs:comment "When the Pan record was created, RFC3339 system local time; Pan's spelling of subtexture:createdDate. Not when the media was made; that is pan:mediaCreatedDate." ;
     rdfs:domain pan:Node ;
     rdfs:range xsd:dateTime .
 
 pan:updatedDate a owl:DatatypeProperty ;
+    owl:equivalentProperty subtexture:updatedDate ;
     rdfs:label "updated date" ;
     rdfs:comment "When this record's own file was last written, RFC3339 system local time. pand writes it on every write of the file; never send it." ;
     rdfs:domain pan:Node ;
@@ -241,9 +241,9 @@ pan:mediaCreatedDate a owl:DatatypeProperty ;
     rdfs:range xsd:dateTime .
 
 pan:description a owl:DatatypeProperty ;
-    owl:equivalentProperty git-lex:description ;
+    owl:equivalentProperty subtexture:description ;
     rdfs:label "description" ;
-    rdfs:comment "A short deliberate summary a person writes; the file spelling of git-lex:description. One value; overwrite it, do not repeat the key." ;
+    rdfs:comment "A short deliberate summary a person writes; Pan's spelling of subtexture:description. One value; overwrite it, do not repeat the key." ;
     rdfs:domain pan:Node ;
     rdfs:range xsd:string .
 
@@ -454,7 +454,7 @@ pan:vectorData a owl:ObjectProperty ;
 pan:item a owl:ObjectProperty ;
     rdfs:label "item" ;
     rdfs:comment "One record this reference's file holds. Reach records through here; never link them from the image." ;
-    rdfs:domain pan:Enrichment ; rdfs:range git-lex:Thing .
+    rdfs:domain pan:Enrichment ; rdfs:range subtexture:Thing .
 
 pan:thumbnail a owl:ObjectProperty ;
     rdfs:label "thumbnail" ;
@@ -462,10 +462,10 @@ pan:thumbnail a owl:ObjectProperty ;
     rdfs:domain pan:Media ; rdfs:range pan:Thumbnail .
 
 pan:relatedToId a owl:ObjectProperty ;
-    owl:equivalentProperty subtexture:relatedToId , git-lex:relatedToId ;
+    owl:equivalentProperty subtexture:relatedToId ;
     rdfs:label "relatedToId" ;
-    rdfs:comment "The Thing this media relates to (its Moment), written <ns/Class/id>; the file spelling of git-lex:relatedToId. Never the bare token." ;
-    rdfs:domain pan:Media ; rdfs:range git-lex:Thing .
+    rdfs:comment "The Thing this media relates to (its Moment), written <ns/Class/id>; Pan's spelling of subtexture:relatedToId. Never the bare token." ;
+    rdfs:domain pan:Media ; rdfs:range subtexture:Thing .
 
 pan:model a owl:DatatypeProperty ;
     rdfs:label "model" ;

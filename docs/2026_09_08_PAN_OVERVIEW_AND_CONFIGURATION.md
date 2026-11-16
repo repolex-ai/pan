@@ -144,6 +144,7 @@ are idle.
 | `<store>/pan.yml` | one store | the store's id; **planned:** its media root, which stages run, which prompt file each uses, its backfill floor, which ontologies apply |
 | `<store>/_ignore/` | one store | the graph and the vector index; never edited by hand |
 | `~/.config/pan/ontology/pan.ttl` | this machine | the ontology the running pand was built with, rewritten at every start; read it, do not edit it |
+| `~/.config/pan/ontology/subtexture.ttl` | this machine | the base ontology pan.ttl stands on (Thing, Set, NamedGraph and the universal properties), written beside it at every start since pan.ttl 0.4.27 |
 | `~/.pan/logs/pand.log` | this machine | the daemon's log, also printed in the terminal that started it |
 
 ### The daemon file, `~/.config/pan/config.yml`
