@@ -660,6 +660,29 @@ What pand does with a request is the same for every provider:
 `GET /whoami` says which provider is configured and who pand takes the
 caller to be.
 
+A server that sends requests for someone, such as a UI, does not hold that
+person's key. It has a key of its own and a **grant** the person signed,
+and it sends a service's token (2026-11-17). pand checks the grant against
+the person's listed key, checks that the grant is still on the machine's
+list of grants (`grants.json`, beside the key list; read at every request,
+so a grant that is ended stops working at once), and checks the token
+against the key the grant names. It then knows two things, and `/whoami`
+gives both:
+
+```json
+{ "identity": "subtexture",
+  "caller": "https://repolex.ai/soul/Soul/<first commit hash>",
+  "actor": "subtexture-ui" }
+```
+
+`caller` is who the request is for. `actor` is the service acting for
+them, and is absent when someone calls with their own token. A delete
+records both in the trash note (`trashed_by`, `trashed_through`).
+
+A grant also lists what the service may do (its scope). pand does not read
+that list yet: a service with any grant in force is served like every other
+caller.
+
 Knowing the caller changes nothing else yet. pand refuses nobody for who
 they are and records no author on anything. Which callers may read or
 write which store has not been decided.

@@ -19,6 +19,11 @@
 //! - A header that fails the check: 401. A broken token is a fault someone
 //!   needs to see; treating it as no token would hide it.
 //!
+//! A caller is one value or two: who the request is for, and, when a
+//! service sent it for them, which service (goodlux, 2026-11-17: accept a
+//! service's token and say who is acting; what a grant permits is not
+//! checked yet).
+//!
 //! Nothing is refused for WHO the caller is. Which callers may read or write
 //! which store is not decided, and when it is, the check goes in
 //! `http::identify`, the one place every request already passes.
@@ -49,9 +54,15 @@ pub struct IdentityYml {
 /// A caller whose claim was checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
-    /// Who it is, as the provider names them. For `subtexture` this is the
-    /// agent's IRI, `https://repolex.ai/soul/Soul/<first commit hash>`.
+    /// Who the request is for, as the provider names them. For `subtexture`
+    /// this is the identity's IRI,
+    /// `https://repolex.ai/soul/Soul/<first commit hash>`.
     pub subject: String,
+    /// The service acting for them, by its name (`subtexture-ui`), when the
+    /// request came through one. Absent when an identity acts for itself.
+    /// "goodlux, through subtexture-ui" and "goodlux, from a terminal" are
+    /// different facts, so both values are kept.
+    pub actor: Option<String>,
 }
 
 /// What pand found out about one request's caller. Handlers read it from the
@@ -65,8 +76,11 @@ pub enum Identity {
     /// No `identity:` block. Nothing is read from a request and nothing is
     /// checked: every caller is unknown.
     Off,
-    /// Subtexture agent tokens: a JWT signed with the agent's own Ed25519
-    /// key, checked against the machine's list of public keys.
+    /// Subtexture tokens. An identity's own token is a JWT signed with its
+    /// Ed25519 key, checked against the machine's list of public keys
+    /// (`keys`). A service's token is signed with the service's key and
+    /// carries a grant signed by the identity it acts for; the grant must
+    /// be on the machine's list of grants, `grants.json` beside `keys`.
     Subtexture { keys: PathBuf },
 }
 
@@ -78,6 +92,12 @@ const SUBTEXTURE_SUBJECT: &str = "https://repolex.ai/soul/Soul/";
 const SKEW_SECS: u64 = 60;
 /// No token may be good for longer than this, whatever it says.
 const MAX_LIFETIME_SECS: u64 = 24 * 3600;
+/// A grant's header says it is one.
+const GRANT_TYP: &str = "grant+jwt";
+/// A grant lives at least this long, so it can never pass as a token.
+const MIN_GRANT_SECS: u64 = 2 * 24 * 3600;
+/// And at most this long.
+const MAX_GRANT_SECS: u64 = 366 * 24 * 3600;
 
 impl Identity {
     /// The provider config.yml asks for. `home` is where `~` leads.
@@ -134,7 +154,7 @@ impl Identity {
                     tracing::warn!(keys = %keys.display(), "a token arrived and the key list is not a JWKS file; caller left unknown");
                     return Ok(None);
                 };
-                verify_subtexture(token, &jwks, now).map(Some)
+                verify_subtexture(token, &jwks, &keys.with_file_name("grants.json"), now).map(Some)
             }
         }
     }
@@ -169,7 +189,140 @@ struct Claims {
     exp: u64,
 }
 
-/// Check one Subtexture token. Six checks, all of them, in this order; the
+/// What a service's token says.
+#[derive(Deserialize)]
+struct ActingClaims {
+    iss: String,
+    sub: String,
+    aud: String,
+    iat: u64,
+    exp: u64,
+    act: Act,
+    grant: String,
+}
+
+#[derive(Deserialize)]
+struct Act {
+    sub: String,
+}
+
+/// What a grant says. Its `scope` is not read: see [`verify_service`].
+#[derive(Deserialize)]
+struct GrantClaims {
+    iss: String,
+    sub: String,
+    aud: String,
+    iat: u64,
+    exp: u64,
+    jti: String,
+    service: String,
+    cnf: Cnf,
+}
+
+#[derive(Deserialize)]
+struct Cnf {
+    jwk: CnfJwk,
+}
+
+#[derive(Deserialize)]
+struct CnfJwk {
+    kty: String,
+    crv: String,
+    x: String,
+}
+
+/// The machine's list of grants, `grants.json`, as git-lex keeps it.
+#[derive(Deserialize)]
+struct Grants {
+    grants: Vec<GrantRecord>,
+}
+
+#[derive(Deserialize)]
+struct GrantRecord {
+    jti: String,
+    grantor: String,
+    service: String,
+    x: String,
+    #[serde(default)]
+    ended: Option<u64>,
+}
+
+/// A JWT taken apart, nothing in it believed yet.
+struct Parts<'a> {
+    /// The header and claims as they were signed: `<header>.<claims>`.
+    signed: &'a str,
+    header: serde_json::Value,
+    claims: Vec<u8>,
+    signature: &'a str,
+}
+
+fn decode(part: &str, what: &str) -> std::result::Result<Vec<u8>, String> {
+    URL_SAFE_NO_PAD.decode(part).map_err(|e| format!("the {what} is not base64url: {e}"))
+}
+
+/// Split a JWT and hold it to the one signature type accepted. `what` is
+/// `token` or `grant`, for the reason given back.
+fn parts<'a>(jwt: &'a str, what: &str) -> std::result::Result<Parts<'a>, String> {
+    let mut it = jwt.split('.');
+    let (Some(h), Some(c), Some(s), None) = (it.next(), it.next(), it.next(), it.next()) else {
+        return Err(format!("not a {what}: expected three parts separated by dots"));
+    };
+    let header: serde_json::Value = serde_json::from_slice(&decode(h, &format!("{what}'s header"))?)
+        .map_err(|e| format!("the {what}'s header is not JSON: {e}"))?;
+    // Fixed here, never taken from the token.
+    if header.get("alg").and_then(|a| a.as_str()) != Some("EdDSA") {
+        return Err(format!("the {what} is not signed with EdDSA, the only signature type accepted"));
+    }
+    Ok(Parts {
+        signed: &jwt[..h.len() + 1 + c.len()],
+        header,
+        claims: decode(c, &format!("{what}'s claims"))?,
+        signature: s,
+    })
+}
+
+/// The listed key a `kid` selects. The `kid` chooses which key to try and
+/// nothing more.
+fn listed<'a>(jwks: &'a Jwks, kid: &str) -> std::result::Result<(&'a Jwk, [u8; 32]), String> {
+    let jwk = jwks
+        .keys
+        .iter()
+        .find(|k| k.kid == kid && k.kty == "OKP" && k.crv == "Ed25519")
+        .ok_or_else(|| format!("no agent on this machine's key list has the id {kid}"))?;
+    let bytes = decode(&jwk.x, "listed key")?
+        .try_into()
+        .map_err(|_| "the listed key is the wrong length".to_string())?;
+    Ok((jwk, bytes))
+}
+
+/// Verify `p`'s signature with `key`; `mismatch` is the reason when it fails.
+fn signed_by(key: &[u8; 32], p: &Parts, what: &str, mismatch: &str) -> std::result::Result<(), String> {
+    let key = ed25519_dalek::VerifyingKey::from_bytes(key).map_err(|e| format!("the key is not usable: {e}"))?;
+    let signature = ed25519_dalek::Signature::from_slice(&decode(p.signature, &format!("{what}'s signature"))?)
+        .map_err(|_| format!("the {what}'s signature is the wrong length"))?;
+    ed25519_dalek::Verifier::verify(&key, p.signed.as_bytes(), &signature).map_err(|_| mismatch.to_string())
+}
+
+/// `iat` not in the future, `exp` in the future, and a lifetime between
+/// `min` and `max` seconds; `allowed` says that range in words.
+fn dates(iat: u64, exp: u64, now: u64, min: u64, max: u64, what: &str, allowed: &str) -> std::result::Result<(), String> {
+    if iat > now + SKEW_SECS {
+        return Err(format!("the {what} is dated in the future"));
+    }
+    if exp <= now {
+        return Err(format!("the {what} has expired"));
+    }
+    if exp < iat || exp - iat > max || exp - iat < min {
+        return Err(format!("the {what}'s lifetime is not {allowed}"));
+    }
+    Ok(())
+}
+
+/// Check one Subtexture token, of either kind. Which kind it is comes from
+/// its unverified claims (a `grant` or an `act` means a service's token);
+/// nothing else is taken from unverified content.
+///
+/// An identity's own token gets six checks, all of them, in this order; the
 /// same six git-lex and Syrinx make, written here because an engine does not
 /// link another engine's code.
 ///
@@ -179,52 +332,118 @@ struct Claims {
 /// 4. `sub` is the agent that key belongs to.
 /// 5. `iat` is not in the future, `exp` is, and they are at most a day apart.
 /// 6. `aud` is `subtexture`.
-fn verify_subtexture(token: &str, jwks: &Jwks, now: u64) -> std::result::Result<Caller, String> {
-    let mut parts = token.split('.');
-    let (Some(h), Some(c), Some(s), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
-        return Err("not a token: expected three parts separated by dots".into());
-    };
-    let decode = |part: &str, what: &str| {
-        URL_SAFE_NO_PAD.decode(part).map_err(|e| format!("the token's {what} is not base64url: {e}"))
-    };
-    let header: serde_json::Value =
-        serde_json::from_slice(&decode(h, "header")?).map_err(|e| format!("the token's header is not JSON: {e}"))?;
-    if header.get("alg").and_then(|a| a.as_str()) != Some("EdDSA") {
-        return Err("the token is not signed with EdDSA, the only signature type accepted".into());
+fn verify_subtexture(token: &str, jwks: &Jwks, grants: &Path, now: u64) -> std::result::Result<Caller, String> {
+    let p = parts(token, "token")?;
+    let peek: serde_json::Value =
+        serde_json::from_slice(&p.claims).map_err(|e| format!("the token's claims are not JSON: {e}"))?;
+    if peek.get("grant").is_some() || peek.get("act").is_some() {
+        return verify_service(&p, jwks, grants, now);
     }
-    let kid = header.get("kid").and_then(|k| k.as_str()).ok_or("the token names no key (no kid)")?;
-    let jwk = jwks
-        .keys
-        .iter()
-        .find(|k| k.kid == kid && k.kty == "OKP" && k.crv == "Ed25519")
-        .ok_or_else(|| format!("no agent on this machine's key list has the id {kid}"))?;
-    let key_bytes: [u8; 32] = decode(&jwk.x, "listed key")?
-        .try_into()
-        .map_err(|_| "the listed key is the wrong length".to_string())?;
-    let key = ed25519_dalek::VerifyingKey::from_bytes(&key_bytes)
-        .map_err(|e| format!("the listed key is not usable: {e}"))?;
-    let signature = ed25519_dalek::Signature::from_slice(&decode(s, "signature")?)
-        .map_err(|_| "the token's signature is the wrong length".to_string())?;
-    ed25519_dalek::Verifier::verify(&key, format!("{h}.{c}").as_bytes(), &signature)
-        .map_err(|_| "the signature does not match the listed key for this agent".to_string())?;
+    if p.header.get("typ").and_then(|t| t.as_str()) == Some(GRANT_TYP) {
+        return Err("this is a grant, not a token; a service presents it inside its own token".into());
+    }
+    let kid = p.header.get("kid").and_then(|k| k.as_str()).ok_or("the token names no key (no kid)")?;
+    let (jwk, key) = listed(jwks, kid)?;
+    signed_by(&key, &p, "token", "the signature does not match the listed key for this agent")?;
     let claims: Claims =
-        serde_json::from_slice(&decode(c, "claims")?).map_err(|e| format!("the token's claims are incomplete: {e}"))?;
+        serde_json::from_slice(&p.claims).map_err(|e| format!("the token's claims are incomplete: {e}"))?;
     if claims.sub != format!("{SUBTEXTURE_SUBJECT}{}", jwk.kid) {
         return Err("the token says it is a different agent than the one whose key signed it".into());
     }
-    if claims.iat > now + SKEW_SECS {
-        return Err("the token is dated in the future".into());
+    dates(claims.iat, claims.exp, now, 0, MAX_LIFETIME_SECS, "token", "within the 24 hours allowed")?;
+    if claims.aud != SUBTEXTURE_AUDIENCE {
+        return Err(format!("the token is for {:?}, not for {SUBTEXTURE_AUDIENCE:?}", claims.aud));
     }
-    if claims.exp <= now {
-        return Err("the token has expired".into());
+    Ok(Caller { subject: claims.sub, actor: None })
+}
+
+/// Check a service's token: one signed with the service's own key, carrying
+/// the grant that lets it act for someone. In this order, nothing inside
+/// the token choosing what is trusted:
+///
+/// 1. The grant, checked as a token is: EdDSA, `typ` is `grant+jwt`, `kid`
+///    selects the listed key, the signature verifies, `sub` and `iss` are
+///    that identity, the dates hold (2 to 366 days), `aud` is `subtexture`.
+/// 2. The grant is in force on this machine: its `jti` is in `grants.json`
+///    with no `ended` value, and that record agrees with it on grantor,
+///    service and key. The file is read at every token, so ending a grant
+///    takes effect at once.
+/// 3. The token's signature verifies with the key the grant names.
+/// 4. The token is for the grantor (`sub`), by the granted service
+///    (`act.sub`, `iss`).
+/// 5. The token's own dates: not future, not expired, at most a day long,
+///    and not outliving the grant.
+/// 6. `aud` is `subtexture`.
+///
+/// NOT DONE, on purpose (goodlux, 2026-11-17): the grant's `scope` is not
+/// read. Which words a grant must carry for pand to serve a request has not
+/// been reviewed, and pand refuses nobody for who they are. When it is
+/// decided, the check goes in `http::identify` with the rest.
+fn verify_service(p: &Parts, jwks: &Jwks, grants: &Path, now: u64) -> std::result::Result<Caller, String> {
+    let claims: ActingClaims =
+        serde_json::from_slice(&p.claims).map_err(|e| format!("the service token's claims are incomplete: {e}"))?;
+
+    // 1. The grant.
+    let g = parts(&claims.grant, "grant")?;
+    if g.header.get("typ").and_then(|t| t.as_str()) != Some(GRANT_TYP) {
+        return Err("what the token carries as its grant is not a grant".into());
     }
-    if claims.exp < claims.iat || claims.exp - claims.iat > MAX_LIFETIME_SECS {
-        return Err(format!("the token's lifetime is longer than the {} hours allowed", MAX_LIFETIME_SECS / 3600));
+    let kid = g.header.get("kid").and_then(|k| k.as_str()).ok_or("the grant names no key (no kid)")?;
+    let (jwk, key) = listed(jwks, kid)?;
+    signed_by(&key, &g, "grant", "the grant's signature does not match the listed key of the one it says granted it")?;
+    let terms: GrantClaims =
+        serde_json::from_slice(&g.claims).map_err(|e| format!("the grant's claims are incomplete: {e}"))?;
+    if terms.sub != format!("{SUBTEXTURE_SUBJECT}{}", jwk.kid) || terms.iss != terms.sub {
+        return Err("the grant says it is from a different identity than the one whose key signed it".into());
+    }
+    dates(terms.iat, terms.exp, now, MIN_GRANT_SECS, MAX_GRANT_SECS, "grant", "between the 2 and 366 days allowed")?;
+    if terms.aud != SUBTEXTURE_AUDIENCE {
+        return Err(format!("the grant is for {:?}, not for {SUBTEXTURE_AUDIENCE:?}", terms.aud));
+    }
+
+    // 2. Still in force on this machine.
+    let list: Grants = std::fs::read_to_string(grants)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .ok_or_else(|| format!("this machine's list of grants ({}) cannot be read, so no grant is in force", grants.display()))?;
+    let record = list
+        .grants
+        .iter()
+        .find(|r| r.jti == terms.jti)
+        .ok_or("the grant is not on this machine's list of grants")?;
+    if record.ended.is_some() {
+        return Err("the grant has been ended".into());
+    }
+    if record.grantor != jwk.kid || record.service != terms.service || record.x != terms.cnf.jwk.x {
+        return Err("the grant does not match what this machine's list says was granted".into());
+    }
+
+    // 3. The service's signature, with the key the grant names.
+    if terms.cnf.jwk.kty != "OKP" || terms.cnf.jwk.crv != "Ed25519" {
+        return Err("the grant names a key that is not Ed25519".into());
+    }
+    let service_key: [u8; 32] = decode(&terms.cnf.jwk.x, "service's key")?
+        .try_into()
+        .map_err(|_| "the grant names a key of the wrong length".to_string())?;
+    signed_by(&service_key, p, "token", "the token is not signed by the service the grant names")?;
+
+    // 4. For the grantor, by the granted service.
+    if claims.sub != terms.sub {
+        return Err("the token is for someone other than the one who granted".into());
+    }
+    if claims.act.sub != terms.service || claims.iss != format!("service:{}", terms.service) {
+        return Err("the token names a different service than the grant".into());
+    }
+
+    // 5 and 6.
+    dates(claims.iat, claims.exp, now, 0, MAX_LIFETIME_SECS, "token", "within the 24 hours allowed")?;
+    if claims.exp > terms.exp {
+        return Err("the token outlives its grant".into());
     }
     if claims.aud != SUBTEXTURE_AUDIENCE {
         return Err(format!("the token is for {:?}, not for {SUBTEXTURE_AUDIENCE:?}", claims.aud));
     }
-    Ok(Caller { subject: claims.sub })
+    Ok(Caller { subject: claims.sub, actor: Some(terms.service) })
 }
 
 #[cfg(test)]
@@ -274,7 +493,136 @@ mod tests {
     }
 
     fn check(token: &str) -> std::result::Result<Caller, String> {
-        verify_subtexture(token, &serde_json::from_str(&jwks_text()).unwrap(), NOW)
+        verify_subtexture(token, &serde_json::from_str(&jwks_text()).unwrap(), Path::new("/nowhere/grants.json"), NOW)
+    }
+
+    const DAY: u64 = 24 * 3600;
+    const SERVICE: &str = "some-ui";
+
+    fn service_key() -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[3u8; 32])
+    }
+
+    fn x_of(k: &ed25519_dalek::SigningKey) -> String {
+        URL_SAFE_NO_PAD.encode(k.verifying_key().as_bytes())
+    }
+
+    /// A grant from the listed identity to SERVICE, holding `holder`'s key.
+    fn grant(jti: &str, iat: u64, exp: u64, holder: &ed25519_dalek::SigningKey, signer: &ed25519_dalek::SigningKey) -> String {
+        let h = format!(r#"{{"alg":"EdDSA","typ":"grant+jwt","kid":"{KID}"}}"#);
+        let c = format!(
+            r#"{{"iss":"{me}","sub":"{me}","aud":"subtexture","iat":{iat},"exp":{exp},"jti":"{jti}","service":"{SERVICE}","scope":"pan:read","cnf":{{"jwk":{{"kty":"OKP","crv":"Ed25519","x":"{x}"}}}}}}"#,
+            me = me(),
+            x = x_of(holder)
+        );
+        sign(&h, &c, signer)
+    }
+
+    fn good_grant() -> String {
+        grant("g1", NOW - 100, NOW + 90 * DAY, &service_key(), &key())
+    }
+
+    /// A service's token carrying `grant`, signed with `with`.
+    fn acting(grant: &str, sub: &str, actor: &str, iat: u64, exp: u64, with: &ed25519_dalek::SigningKey) -> String {
+        let c = format!(
+            r#"{{"iss":"service:{actor}","sub":"{sub}","act":{{"sub":"{actor}"}},"aud":"subtexture","iat":{iat},"exp":{exp},"jti":"t","grant":"{grant}"}}"#
+        );
+        sign(r#"{"alg":"EdDSA","typ":"JWT"}"#, &c, with)
+    }
+
+    fn good_acting() -> String {
+        acting(&good_grant(), &me(), SERVICE, NOW - 10, NOW + 3600, &service_key())
+    }
+
+    /// The machine's list with one grant on it, as git-lex writes it.
+    fn grants_file(dir: &Path, jti: &str, x: &str, ended: bool) -> PathBuf {
+        let ended = if ended { r#","ended":1"# } else { "" };
+        let p = dir.join("grants.json");
+        std::fs::write(
+            &p,
+            format!(r#"{{"grants":[{{"jti":"{jti}","grantor":"{KID}","service":"{SERVICE}","scope":"pan:read","x":"{x}","iat":0,"exp":0{ended}}}]}}"#),
+        )
+        .unwrap();
+        p
+    }
+
+    fn check_with(token: &str, grants: &Path) -> std::result::Result<Caller, String> {
+        verify_subtexture(token, &serde_json::from_str(&jwks_text()).unwrap(), grants, NOW)
+    }
+
+    #[test]
+    fn a_service_with_a_grant_in_force_is_the_grantor_through_that_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = grants_file(dir.path(), "g1", &x_of(&service_key()), false);
+        let seen = check_with(&good_acting(), &list).unwrap();
+        assert_eq!(seen, Caller { subject: me(), actor: Some(SERVICE.into()) });
+        // The whole path, header to caller, with grants.json found beside
+        // the key list.
+        let p = provider(dir.path());
+        let seen = p.identify(Some(&format!("Bearer {}", good_acting())), NOW).unwrap().unwrap();
+        assert_eq!(seen.actor.as_deref(), Some(SERVICE));
+    }
+
+    #[test]
+    fn every_way_a_service_token_can_be_wrong_is_refused_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let x = x_of(&service_key());
+        let list = grants_file(dir.path(), "g1", &x, false);
+        let refused = |t: &str| check_with(t, &list).unwrap_err();
+        // Expired.
+        let t = acting(&good_grant(), &me(), SERVICE, NOW - 7200, NOW - 1, &service_key());
+        assert!(refused(&t).contains("expired"));
+        // Good for longer than a day.
+        let t = acting(&good_grant(), &me(), SERVICE, NOW - 10, NOW + 25 * 3600, &service_key());
+        assert!(refused(&t).contains("lifetime"));
+        // Altered after signing.
+        let mut parts: Vec<String> = good_acting().split('.').map(String::from).collect();
+        parts[1] = URL_SAFE_NO_PAD.encode(
+            String::from_utf8(URL_SAFE_NO_PAD.decode(&parts[1]).unwrap()).unwrap().replace(&format!("{}", NOW + 3600), &format!("{}", NOW + 7200)),
+        );
+        assert!(refused(&parts.join(".")).contains("not signed by the service"));
+        // Signed with a key other than the one the grant names.
+        let stranger = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let t = acting(&good_grant(), &me(), SERVICE, NOW - 10, NOW + 3600, &stranger);
+        assert!(refused(&t).contains("not signed by the service"));
+        // The grant presented as if it were a token.
+        assert!(refused(&good_grant()).contains("this is a grant"));
+        // A grant nobody on the key list signed: a stranger granting in the
+        // listed identity's name.
+        let forged = grant("g1", NOW - 100, NOW + 90 * DAY, &service_key(), &stranger);
+        let t = acting(&forged, &me(), SERVICE, NOW - 10, NOW + 3600, &service_key());
+        assert!(refused(&t).contains("grant's signature"));
+        // A real grant, a different service name on the token.
+        let t = acting(&good_grant(), &me(), "other-ui", NOW - 10, NOW + 3600, &service_key());
+        assert!(refused(&t).contains("different service"));
+        // A real grant, the token speaking for someone else.
+        let other = format!("{SUBTEXTURE_SUBJECT}700c5b0000000000000000000000000000000000");
+        let t = acting(&good_grant(), &other, SERVICE, NOW - 10, NOW + 3600, &service_key());
+        assert!(refused(&t).contains("someone other"));
+        // A grant too short to be one (a day), and one already over.
+        let short = grant("g1", NOW - 100, NOW + DAY, &service_key(), &key());
+        let t = acting(&short, &me(), SERVICE, NOW - 10, NOW + 3600, &service_key());
+        assert!(refused(&t).contains("grant's lifetime"));
+        let over = grant("g1", NOW - 90 * DAY, NOW - 1, &service_key(), &key());
+        let t = acting(&over, &me(), SERVICE, NOW - 10, NOW + 3600, &service_key());
+        assert!(refused(&t).contains("grant has expired"));
+        // A token that would outlive its grant.
+        let ending = grant("g1", NOW - 89 * DAY, NOW + 600, &service_key(), &key());
+        let t = acting(&ending, &me(), SERVICE, NOW - 10, NOW + 3600, &service_key());
+        assert!(refused(&t).contains("outlives"));
+        // A signed grant that is not on the machine's list (a replaced one).
+        let old = grant("g0", NOW - 100, NOW + 90 * DAY, &service_key(), &key());
+        let t = acting(&old, &me(), SERVICE, NOW - 10, NOW + 3600, &service_key());
+        assert!(refused(&t).contains("not on this machine's list"));
+        // On the list, and the list names a different key for it.
+        let other_list = tempfile::tempdir().unwrap();
+        let l = grants_file(other_list.path(), "g1", &x_of(&stranger), false);
+        assert!(check_with(&good_acting(), &l).unwrap_err().contains("does not match what"));
+        // Ended.
+        let l = grants_file(other_list.path(), "g1", &x, true);
+        assert!(check_with(&good_acting(), &l).unwrap_err().contains("ended"));
+        // No list of grants on this machine at all.
+        assert!(check(&good_acting()).unwrap_err().contains("list of grants"));
     }
 
     #[test]
@@ -328,7 +676,7 @@ mod tests {
         // Another scheme is not a claim this provider reads.
         assert_eq!(p.identify(Some("Basic dXNlcjpwdw=="), NOW).unwrap(), None);
         let seen = p.identify(Some(&format!("Bearer {}", good())), NOW).unwrap();
-        assert_eq!(seen.unwrap().subject, me());
+        assert_eq!(seen.unwrap(), Caller { subject: me(), actor: None });
         assert!(p.identify(Some("Bearer nonsense"), NOW).is_err());
     }
 

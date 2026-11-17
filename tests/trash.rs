@@ -85,7 +85,7 @@ fn a_deleted_image_leaves_the_store_whole_and_comes_back_whole() {
 
     // Deleted: nothing of it is left under the media root, the original
     // included; no fact, no search hit, no membership.
-    let gone = store.delete_by(&a.id, Some("https://repolex.ai/soul/Soul/someone")).unwrap();
+    let gone = store.delete_by(&a.id, Some("https://repolex.ai/soul/Soul/someone"), Some("some-ui")).unwrap();
     assert_eq!(gone.files, plan.files);
     let left = walk(&store.layout.media_root);
     assert!(
@@ -104,6 +104,7 @@ fn a_deleted_image_leaves_the_store_whole_and_comes_back_whole() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, format!("<pan/Image/{}>", a.id));
     assert_eq!(listed[0].trashed_by.as_deref(), Some("https://repolex.ai/soul/Soul/someone"));
+    assert_eq!(listed[0].trashed_through.as_deref(), Some("some-ui"));
     assert_eq!(walk(&store.trash_root().join(&a.id).join("files")).len(), plan.files.len());
     // Deleting it again is "not found", as for anything that is not there.
     assert!(store.delete(&a.id).unwrap_err().to_string().contains("not found"));

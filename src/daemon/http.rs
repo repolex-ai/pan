@@ -525,11 +525,15 @@ pub struct WhoAmI {
     /// The identity provider this pand is configured with: `off` when there
     /// is none, otherwise its name (`subtexture`).
     pub identity: String,
-    /// Who the caller is, when the request carried a token that checked
-    /// out: for `subtexture`, the agent's IRI. Absent when no token was
-    /// sent or nothing on this machine could check it.
+    /// Who the request is for, when it carried a token that checked out:
+    /// for `subtexture`, the identity's IRI. Absent when no token was sent
+    /// or nothing on this machine could check it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caller: Option<String>,
+    /// The service acting for the caller, by name, when the token was a
+    /// service's. Absent when the caller acts for itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 /// Every request passes here once, before its handler (goodlux, 2026-11-16).
@@ -576,7 +580,8 @@ async fn whoami(
 ) -> Json<WhoAmI> {
     Json(WhoAmI {
         identity: d.cfg.identity.name().to_string(),
-        caller: seen.0.map(|c| c.subject),
+        caller: seen.0.as_ref().map(|c| c.subject.clone()),
+        actor: seen.0.and_then(|c| c.actor),
     })
 }
 
@@ -1050,6 +1055,9 @@ pub struct TrashedOut {
     /// Who asked, when pand knew who was calling.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trashed_by: Option<String>,
+    /// The service that asked for them, when the request came through one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trashed_through: Option<String>,
     /// When pand will remove it for good unless it is restored first.
     pub removed_after: String,
     /// Every file moved, relative to the media root; the file it arrived as
@@ -1078,6 +1086,7 @@ fn trashed_out(d: &Daemon, store: &str, t: crate::trash::Trashed) -> TrashedOut 
         class: t.class,
         trashed_date: t.trashed_date,
         trashed_by: t.trashed_by,
+        trashed_through: t.trashed_through,
         removed_after,
         files: t.files,
         bytes: t.bytes,
@@ -1109,9 +1118,9 @@ async fn delete_media(
 ) -> Result<Json<TrashedOut>, ApiError> {
     let (store, id) = locate(&d, &given)?;
     let s2 = store.clone();
-    let by = seen.0.map(|c| c.subject);
+    let (by, through) = seen.0.map(|c| (Some(c.subject), c.actor)).unwrap_or_default();
     let trashed = tokio::task::spawn_blocking(move || {
-        let t = s2.pan.delete_by(&id, by.as_deref())?;
+        let t = s2.pan.delete_by(&id, by.as_deref(), through.as_deref())?;
         s2.pan.flush()?;
         Ok::<_, anyhow::Error>(t)
     })

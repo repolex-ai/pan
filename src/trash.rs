@@ -63,6 +63,9 @@ pub struct Trashed {
     /// Who asked, when pand knew: the caller its identity provider named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trashed_by: Option<String>,
+    /// The service that asked for them, when the request came through one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_through: Option<String>,
     /// Every file moved, relative to the media root.
     pub files: Vec<String>,
     /// Bytes those files hold.
@@ -121,10 +124,10 @@ impl Pan {
     /// What deleting this object would move to the trash, without moving
     /// anything.
     pub fn delete_plan(&self, id: &str) -> Result<Trashed> {
-        self.plan(id, None).map(|(plan, _)| plan)
+        self.plan(id, None, None).map(|(plan, _)| plan)
     }
 
-    fn plan(&self, id: &str, by: Option<&str>) -> Result<(Trashed, crate::Belongings)> {
+    fn plan(&self, id: &str, by: Option<&str>, through: Option<&str>) -> Result<(Trashed, crate::Belongings)> {
         let own = self.belongings(id)?;
         let id = bare_id(own.subject.as_str());
         // Which indexes hold a vector for it: its own id for an embedding,
@@ -190,6 +193,7 @@ impl Pan {
                 iri: own.subject.as_str().to_string(),
                 trashed_date: now_local(),
                 trashed_by: by.map(String::from),
+                trashed_through: through.map(String::from),
                 files,
                 bytes,
                 statements: own.statements.len(),
@@ -203,12 +207,13 @@ impl Pan {
 
     /// Delete a media object: move it to the trash. See the module text.
     pub fn delete(&self, id: &str) -> Result<Trashed> {
-        self.delete_by(id, None)
+        self.delete_by(id, None, None)
     }
 
-    /// [`Pan::delete`], recording who asked.
-    pub fn delete_by(&self, id: &str, by: Option<&str>) -> Result<Trashed> {
-        let (note, own) = self.plan(id, by)?;
+    /// [`Pan::delete`], recording who asked (`by`) and the service they
+    /// asked through, when there was one.
+    pub fn delete_by(&self, id: &str, by: Option<&str>, through: Option<&str>) -> Result<Trashed> {
+        let (note, own) = self.plan(id, by, through)?;
         let id = bare_id(own.subject.as_str());
         let dir = self.trash_dir(&id);
         if dir.exists() {
