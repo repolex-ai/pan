@@ -143,6 +143,9 @@ struct ConfigYml {
     /// Who says who a caller is. Absent = nobody: pand reads no identity
     /// from a request (Pan on its own). See daemon/identity.rs.
     identity: Option<super::identity::IdentityYml>,
+    /// How many days a deleted media object stays in the trash before pand
+    /// removes it for good. Absent = 30.
+    trash_keep_days: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +173,9 @@ pub struct DaemonConfig {
     /// The identity provider this install uses; `Off` when config.yml has no
     /// `identity:` block (goodlux, 2026-11-16).
     pub identity: super::identity::Identity,
+    /// Days a deleted media object stays in a store's trash (goodlux,
+    /// 2026-11-17: a short time to get back what should not have gone).
+    pub trash_keep_days: u32,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -452,6 +458,7 @@ impl DaemonConfig {
         Ok(DaemonConfig {
             path: path.to_path_buf(),
             identity,
+            trash_keep_days: yml.trash_keep_days.unwrap_or(crate::trash::DEFAULT_KEEP_DAYS),
             stores,
             default: yml.default.map(|p| expand_home(&p)),
             media_volume: yml.media_volume.map(|p| expand_home(&p)),

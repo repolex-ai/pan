@@ -46,6 +46,7 @@ pub mod layout;
 pub mod npy;
 pub mod pngchunk;
 pub mod thumbnail;
+pub mod trash;
 pub mod wire;
 pub mod work;
 pub mod xmp;
@@ -114,6 +115,19 @@ const IDENTITY_PREDICATES: [&str; 3] = [
     "https://repolex.ai/ontology/git-lex/id",
     "https://repolex.ai/ontology/subtexture/id",
 ];
+
+/// What belongs to one media object and to nothing else. See
+/// [`Pan::belongings`].
+pub(crate) struct Belongings {
+    pub subject: NamedNode,
+    /// Paths relative to the media root; a listed file may not exist.
+    pub files: Vec<String>,
+    /// The object first, then its thumbnail, references and records.
+    pub nodes: Vec<NamedNode>,
+    pub face_ids: Vec<String>,
+    /// Every statement whose subject is one of `nodes`.
+    pub statements: Vec<Quad>,
+}
 
 /// The angle-bracket form of a pan identity, as it appears everywhere a
 /// person or another tool sees it: `<pan/Image/k7m2p9x4>` — the same notation
@@ -2816,9 +2830,12 @@ impl Pan {
         self.restamp(id)
     }
 
-    /// Delete an object: media, thumbnail, every file a stage wrote for it,
-    /// its index entries, and every statement about it or its records.
-    pub fn delete(&self, id: &str) -> Result<()> {
+    /// Everything that exists only because one media object does: the object
+    /// itself, its thumbnail, its stage references and the records each
+    /// holds, and every file any of them names. Read from the graph; no path
+    /// is guessed. A node the object merely points at (a set, a Moment) is
+    /// someone else's and is not in here.
+    pub(crate) fn belongings(&self, id: &str) -> Result<Belongings> {
         let Some(subject) = self.subject_for(id)? else {
             return Err(anyhow!("id not found: {id}"));
         };
@@ -2829,17 +2846,14 @@ impl Pan {
                 .find(|(p, _)| p == &format!("{PAN_NS}{local}"))
                 .and_then(|(_, v)| v.first().cloned())
         };
-        // Files: the media, the thumbnail, and
-        // everything each stage wrote — the record, the server's answer, and
-        // whatever the records themselves point at (vector, map, overlay,
-        // mask). Every path is read from the graph; none is guessed.
-        let mut rels: Vec<String> = Vec::new();
-        rels.extend(pan_val("mediaPath"));
-        // The nodes that exist only because this object does: its thumbnail,
-        // its references, and the records each reference holds. A node the
-        // object merely points at (an ImageSet, a Moment) is someone else's
-        // and keeps every statement it has.
-        let mut linked: Vec<NamedNode> = Vec::new();
+        let mut files: Vec<String> = Vec::new();
+        files.extend(pan_val("mediaPath"));
+        // The file as it arrived, when Pan converted it to PNG: kept under
+        // img/original/ and named by pan:sourceFile. It belongs to the
+        // object as much as the PNG does (goodlux, 2026-11-17: until now a
+        // delete left it on disk with nothing pointing at it).
+        files.extend(pan_val("sourceFile"));
+        let mut nodes: Vec<NamedNode> = vec![subject.clone()];
         let own_links = [
             "thumbnail",
             "captionData",
@@ -2850,7 +2864,7 @@ impl Pan {
             face::REF_LOCAL,
         ];
         // Face vectors sit in their index under the FACE's id, not the
-        // image's, so each one is taken out by name once the graph is clear.
+        // image's.
         let mut face_ids: Vec<String> = Vec::new();
         for (pred, values) in &facts {
             let Some(local) = pred.strip_prefix(PAN_NS) else {
@@ -2864,7 +2878,7 @@ impl Pan {
                     continue;
                 };
                 for field in ["path", "modelReplyPath"] {
-                    rels.extend(self.node_field(v, field)?);
+                    files.extend(self.node_field(v, field)?);
                 }
                 let items: Vec<NamedNode> = self
                     .store
@@ -2882,56 +2896,36 @@ impl Pan {
                     .collect();
                 for item in items {
                     for field in ["vectorPath", "depthMapPath", "overlayPath", "maskPath"] {
-                        rels.extend(self.node_field(item.as_str(), field)?);
+                        files.extend(self.node_field(item.as_str(), field)?);
                     }
                     if local == face::REF_LOCAL {
                         face_ids.push(bare_id(item.as_str()));
                     }
-                    linked.push(item);
+                    nodes.push(item);
                 }
-                linked.push(node);
+                nodes.push(node);
             }
         }
-        rels.sort();
-        rels.dedup();
-        for rel in &rels {
-            let abs = self.layout.abs(rel);
-            if abs.exists() {
-                fs::remove_file(&abs).with_context(|| format!("remove {}", abs.display()))?;
+        files.sort();
+        files.dedup();
+        let mut statements: Vec<Quad> = Vec::new();
+        for s in &nodes {
+            for q in self.store.quads_for_pattern(
+                Some(s.into()),
+                None,
+                None,
+                Some(crate::config::pan_graph().as_ref()),
+            ) {
+                statements.push(q.context("read statements")?);
             }
         }
-        let mut t = self
-            .store
-            .start_transaction()
-            .context("start transaction")?;
-        let mut targets = vec![subject.clone()];
-        targets.extend(linked);
-        for s in &targets {
-            let qs: Vec<Quad> = self
-                .store
-                .quads_for_pattern(
-                    Some(s.into()),
-                    None,
-                    None,
-                    Some(crate::config::pan_graph().as_ref()),
-                )
-                .collect::<std::result::Result<_, _>>()
-                .context("scan for delete")?;
-            for q in &qs {
-                t.remove(q.as_ref());
-            }
-        }
-        t.commit().context("commit delete")?;
-
-        self.remove_from_indexes(id)?;
-        for fid in &face_ids {
-            self.remove_from_indexes(fid)?;
-        }
-        self.changed();
-        if let Some(w) = locked(&self.work).as_mut() {
-            w.remove_image(subject.as_str());
-        }
-        Ok(())
+        Ok(Belongings {
+            subject,
+            files,
+            nodes,
+            face_ids,
+            statements,
+        })
     }
 
     /// Take a node out of every vector index, in memory or on disk, loading

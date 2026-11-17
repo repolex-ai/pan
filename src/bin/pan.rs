@@ -55,6 +55,22 @@ fn usage() -> ! {
                leaves the links already there.\n  \
            pan unset <pan/Image/id> rating relatedToId='<pan/ImageSet/id>'\n      \
                Remove a field you set. A link comes off one at a time, named.\n  \
+           pan delete-plan <pan/Image/id> [<pan/Video/id> …]\n      \
+               What deleting each one would move to the trash: its files, how\n      \
+               much disk, the sets it is in. Changes nothing.\n  \
+           pan delete <pan/Image/id> [<pan/Video/id> …]\n      \
+               Delete images or videos. Each one leaves the Pan at once and is\n      \
+               kept in its store's trash for 30 days, where `pan trash restore`\n      \
+               can bring it back. After that it is removed from disk for good.\n  \
+           pan trash list [<user-id>]\n      \
+               What is in the trash, and when each item will be removed for\n      \
+               good; every store when none is named.\n  \
+           pan trash restore <pan/Image/id> [<pan/Video/id> …]\n      \
+               Bring deleted media back: its file, its captions and other\n      \
+               records, its place in search. A set it was in that has since\n      \
+               been deleted is named, not remade.\n  \
+           pan trash empty <user-id>\n      \
+               Remove everything in one store's trash from disk now. No undo.\n  \
            pan redo  <pan/Image/id> embed\n      \
                Run one stage again: caption, embed, segment, pose, depth or face.\n      \
                Images only; videos do not go through the stages.\n  \
@@ -171,6 +187,36 @@ fn json_value(v: &str) -> serde_json::Value {
             Err(_) => serde_json::Value::String(v.to_string()),
         },
     }
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+}
+
+/// One line for a deleted, or about to be deleted, media object.
+fn print_trashed(v: &serde_json::Value, what: &str) {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    let n = |k: &str| v.get(k).and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+    let sets: Vec<&str> = v
+        .get("sets")
+        .and_then(|x| x.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str())
+        .collect();
+    println!(
+        "{what}  {}  store {}  {} files  {}{}{}",
+        s("id"),
+        s("store"),
+        n("files"),
+        megabytes(v.get("bytes").and_then(|b| b.as_u64()).unwrap_or(0)),
+        if sets.is_empty() { String::new() } else { format!("  in {}", sets.join(" ")) },
+        if what == "in trash" {
+            format!("  deleted {}  removed for good after {}", s("trashed_date"), s("removed_after"))
+        } else {
+            String::new()
+        },
+    );
 }
 
 fn encode_id(id: &str) -> String {
@@ -312,6 +358,125 @@ fn main() -> Result<()> {
             )?;
             println!("{}", serde_json::to_string_pretty(&v)?);
             Ok(())
+        }
+        "delete-plan" | "delete" => {
+            if rest.is_empty() {
+                usage();
+            }
+            let doing = cmd == "delete";
+            let (mut files, mut bytes) = (0usize, 0u64);
+            for id in &rest {
+                let url = if doing {
+                    format!("{base}/media/{}", encode_id(id))
+                } else {
+                    format!("{base}/media/{}/delete-plan", encode_id(id))
+                };
+                let req = if doing { c.delete(url) } else { c.get(url) };
+                // The first one that fails stops the run: what came before
+                // it is in the trash, what comes after is untouched.
+                let v = check(req.send().map_err(not_running)?)
+                    .with_context(|| format!("{id}: stopped here; the ones after it were not touched"))?;
+                print_trashed(&v, if doing { "deleted" } else { "would delete" });
+                files += v.get("files").and_then(|f| f.as_array()).map(|f| f.len()).unwrap_or(0);
+                bytes += v.get("bytes").and_then(|b| b.as_u64()).unwrap_or(0);
+            }
+            if doing {
+                eprintln!(
+                    "{} deleted: {files} files, {} moved to the trash. `pan trash restore <id>` brings one back; after 30 days they are removed for good.",
+                    rest.len(),
+                    megabytes(bytes)
+                );
+            } else {
+                eprintln!(
+                    "{} would be deleted: {files} files, {}. Nothing was changed.",
+                    rest.len(),
+                    megabytes(bytes)
+                );
+            }
+            Ok(())
+        }
+        "trash" => {
+            let Some((sub, args)) = rest.split_first() else {
+                usage()
+            };
+            match (sub.as_str(), args) {
+                ("list", stores) if stores.len() <= 1 => {
+                    let ids: Vec<String> = match stores.first() {
+                        Some(s) => vec![s.clone()],
+                        None => check(c.get(format!("{base}/stores")).send().map_err(not_running)?)?
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|s| s.get("id").and_then(|x| x.as_str()).map(String::from))
+                            .collect(),
+                    };
+                    let (mut n, mut bytes) = (0usize, 0u64);
+                    for store in ids {
+                        let v = check(
+                            c.get(format!("{base}/stores/{store}/trash"))
+                                .send()
+                                .map_err(not_running)?,
+                        )?;
+                        for t in v.as_array().into_iter().flatten() {
+                            print_trashed(t, "in trash");
+                            n += 1;
+                            bytes += t.get("bytes").and_then(|b| b.as_u64()).unwrap_or(0);
+                        }
+                    }
+                    eprintln!("{n} in the trash, {}.", megabytes(bytes));
+                    Ok(())
+                }
+                ("restore", ids) if !ids.is_empty() => {
+                    for id in ids {
+                        let v = check(
+                            c.post(format!("{base}/trash/{}/restore", encode_id(id)))
+                                .send()
+                                .map_err(not_running)?,
+                        )
+                        .with_context(|| format!("{id}: stopped here; the ones after it were not touched"))?;
+                        println!("{}", serde_json::to_string_pretty(&v)?);
+                    }
+                    Ok(())
+                }
+                ("empty", [store]) => {
+                    // Irreversible, so it says what it is about to do and
+                    // asks for the store id back, as deleting a set does.
+                    let v = check(
+                        c.get(format!("{base}/stores/{store}/trash"))
+                            .send()
+                            .map_err(not_running)?,
+                    )?;
+                    let items = v.as_array().cloned().unwrap_or_default();
+                    if items.is_empty() {
+                        eprintln!("The trash of {store} is empty. Nothing to do.");
+                        return Ok(());
+                    }
+                    let bytes: u64 = items.iter().filter_map(|t| t.get("bytes").and_then(|b| b.as_u64())).sum();
+                    eprintln!(
+                        "This removes {} deleted media from disk for good ({}), every file of each one.\n\
+                         There is no undo.\n\
+                         Type the store id ({store}) to confirm, or anything else to stop:",
+                        items.len(),
+                        megabytes(bytes)
+                    );
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer).context("read the confirmation")?;
+                    if answer.trim() != store.as_str() {
+                        bail!("not confirmed. Nothing was removed.");
+                    }
+                    let gone = check(
+                        c.delete(format!("{base}/stores/{store}/trash"))
+                            .send()
+                            .map_err(not_running)?,
+                    )?;
+                    eprintln!(
+                        "{} removed for good.",
+                        gone.as_array().map(|g| g.len()).unwrap_or(0)
+                    );
+                    Ok(())
+                }
+                _ => usage(),
+            }
         }
         "redo" => {
             let [id, stage] = rest.as_slice() else {

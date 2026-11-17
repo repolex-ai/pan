@@ -116,6 +116,29 @@ pub async fn run(d: Arc<Daemon>) {
         });
     }
     {
+        // The trash: whatever has sat in a store's trash longer than
+        // trash_keep_days is removed for good, at start and once a day
+        // (goodlux, 2026-11-17).
+        let d = d.clone();
+        loops.spawn(async move {
+            loop {
+                for store in d.stores.clone() {
+                    let (s, days) = (store.clone(), d.cfg.trash_keep_days);
+                    match tokio::task::spawn_blocking(move || s.pan.trash_purge(days)).await {
+                        Ok(Ok(gone)) if !gone.is_empty() => {
+                            let ids: Vec<&str> = gone.iter().map(|t| t.id.as_str()).collect();
+                            tracing::info!(store = %store.entry.id, removed = gone.len(), ?ids, days, "trash: removed for good")
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => tracing::error!(store = %store.entry.id, "emptying old trash failed: {e:#}"),
+                        Err(e) => tracing::error!(store = %store.entry.id, "trash task failed: {e}"),
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+            }
+        });
+    }
+    {
         // The counts a health check reports, recomputed off the request
         // path once a minute (issue #71: seven count queries over 200,000
         // images take 7 s). A store that took no write keeps its numbers.

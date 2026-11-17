@@ -1037,21 +1037,166 @@ async fn get_embedding(
         .into_response())
 }
 
+/// A media object in a store's trash, or about to be.
+#[derive(Serialize, ToSchema)]
+pub struct TrashedOut {
+    /// `<pan/Image/k7m2p9x4>`.
+    pub id: String,
+    pub store: String,
+    /// `Image` or `Video`.
+    pub class: String,
+    /// When it was deleted, RFC3339 local time.
+    pub trashed_date: String,
+    /// Who asked, when pand knew who was calling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trashed_by: Option<String>,
+    /// When pand will remove it for good unless it is restored first.
+    pub removed_after: String,
+    /// Every file moved, relative to the media root; the file it arrived as
+    /// included, when Pan converted it.
+    pub files: Vec<String>,
+    pub bytes: u64,
+    /// Statements that left the graph, and the nodes they describe.
+    pub statements: usize,
+    pub records: usize,
+    /// The sets it was a member of.
+    pub sets: Vec<String>,
+    /// Search index entries taken out, as `index/key`.
+    pub vectors: Vec<String>,
+}
+
+fn trashed_out(d: &Daemon, store: &str, t: crate::trash::Trashed) -> TrashedOut {
+    let removed_after = chrono::DateTime::parse_from_rfc3339(&t.trashed_date)
+        .map(|w| {
+            (w + chrono::Duration::days(i64::from(d.cfg.trash_keep_days)))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+        })
+        .unwrap_or_default();
+    TrashedOut {
+        id: t.id,
+        store: store.to_string(),
+        class: t.class,
+        trashed_date: t.trashed_date,
+        trashed_by: t.trashed_by,
+        removed_after,
+        files: t.files,
+        bytes: t.bytes,
+        statements: t.statements,
+        records: t.records,
+        sets: t.sets,
+        vectors: t.vectors.into_iter().map(|v| format!("{}/{}", v.index, v.key)).collect(),
+    }
+}
+
+/// What came back from the trash.
+#[derive(Serialize, ToSchema)]
+pub struct RestoredOut {
+    pub id: String,
+    pub store: String,
+    pub files: usize,
+    pub statements: usize,
+    pub vectors: usize,
+    /// Sets it says it belongs to that no longer exist.
+    pub missing_sets: Vec<String>,
+}
+
 #[utoipa::path(delete, path = "/media/{id}", tag = "media", params(("id" = String, Path)),
-    responses((status = 204), (status = 404, body = ErrorBody)))]
+    responses((status = 200, body = TrashedOut, description = "Deleted: gone from the graph, the search indexes and every route, and moved to the store's trash, where it stays for trash_keep_days (30) and can be restored. After that, or when the trash is emptied, every file is removed for good."), (status = 404, body = ErrorBody)))]
 async fn delete_media(
     State(d): State<Shared>,
+    axum::Extension(seen): axum::Extension<super::identity::Seen>,
     AxPath(given): AxPath<String>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<TrashedOut>, ApiError> {
     let (store, id) = locate(&d, &given)?;
-    tokio::task::spawn_blocking(move || {
-        store.pan.delete(&id)?;
-        store.pan.flush()
+    let s2 = store.clone();
+    let by = seen.0.map(|c| c.subject);
+    let trashed = tokio::task::spawn_blocking(move || {
+        let t = s2.pan.delete_by(&id, by.as_deref())?;
+        s2.pan.flush()?;
+        Ok::<_, anyhow::Error>(t)
     })
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(map_err)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(trashed_out(&d, &store.entry.id, trashed)))
+}
+
+#[utoipa::path(get, path = "/media/{id}/delete-plan", tag = "media", params(("id" = String, Path)),
+    responses((status = 200, body = TrashedOut, description = "What DELETE /media/{id} would move to the trash. Nothing is changed."), (status = 404, body = ErrorBody)))]
+async fn delete_plan(
+    State(d): State<Shared>,
+    AxPath(given): AxPath<String>,
+) -> Result<Json<TrashedOut>, ApiError> {
+    let (store, id) = locate(&d, &given)?;
+    let s2 = store.clone();
+    let plan = tokio::task::spawn_blocking(move || s2.pan.delete_plan(&id))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(map_err)?;
+    Ok(Json(trashed_out(&d, &store.entry.id, plan)))
+}
+
+#[utoipa::path(get, path = "/stores/{id}/trash", tag = "media", params(("id" = String, Path, description = "Store id")),
+    responses((status = 200, body = Vec<TrashedOut>, description = "What is in this store's trash, oldest first."), (status = 404, body = ErrorBody)))]
+async fn store_trash(
+    State(d): State<Shared>,
+    AxPath(store_id): AxPath<String>,
+) -> Result<Json<Vec<TrashedOut>>, ApiError> {
+    let store = d.store_for(Some(&store_id)).map_err(map_err)?;
+    let list = store.pan.trash_list().map_err(map_err)?;
+    Ok(Json(list.into_iter().map(|t| trashed_out(&d, &store.entry.id, t)).collect()))
+}
+
+#[utoipa::path(delete, path = "/stores/{id}/trash", tag = "media", params(("id" = String, Path, description = "Store id")),
+    responses((status = 200, body = Vec<TrashedOut>, description = "Emptied: everything listed is removed from disk for good. There is no undo."), (status = 404, body = ErrorBody)))]
+async fn empty_store_trash(
+    State(d): State<Shared>,
+    AxPath(store_id): AxPath<String>,
+) -> Result<Json<Vec<TrashedOut>>, ApiError> {
+    let store = d.store_for(Some(&store_id)).map_err(map_err)?;
+    let s2 = store.clone();
+    let gone = tokio::task::spawn_blocking(move || s2.pan.trash_empty())
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(map_err)?;
+    Ok(Json(gone.into_iter().map(|t| trashed_out(&d, &store.entry.id, t)).collect()))
+}
+
+#[utoipa::path(post, path = "/trash/{id}/restore", tag = "media", params(("id" = String, Path, description = "<pan/Image/x>, <pan/Video/x> or the bare id of something in a store's trash")),
+    responses((status = 200, body = RestoredOut, description = "Restored: its files, its statements and its search entries are back as they were. Links to sets that no longer exist are listed, not repaired."), (status = 404, body = ErrorBody), (status = 400, body = ErrorBody)))]
+async fn restore_trashed(
+    State(d): State<Shared>,
+    AxPath(given): AxPath<String>,
+) -> Result<Json<RestoredOut>, ApiError> {
+    let id = bare_id(&given);
+    let mut holders = Vec::new();
+    for s in &d.stores {
+        if s.pan.trash_get(&id).map_err(map_err)?.is_some() {
+            holders.push(s.clone());
+        }
+    }
+    let store = match holders.len() {
+        0 => return Err(ApiError(StatusCode::NOT_FOUND, format!("not found in any store's trash: {given}"))),
+        1 => holders.remove(0),
+        n => return Err(ApiError(StatusCode::BAD_REQUEST, format!("{given} is in the trash of {n} stores — ambiguous"))),
+    };
+    let s2 = store.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        let r = s2.pan.trash_restore(&id)?;
+        s2.pan.flush()?;
+        Ok::<_, anyhow::Error>(r)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(map_err)?;
+    Ok(Json(RestoredOut {
+        id: r.id,
+        store: store.entry.id.clone(),
+        files: r.files,
+        statements: r.statements,
+        vectors: r.vectors,
+        missing_sets: r.missing_sets,
+    }))
 }
 
 #[utoipa::path(get, path = "/media/{id}/facts", tag = "media", params(("id" = String, Path)),
@@ -2238,10 +2383,10 @@ async fn videoset_remove(
 #[derive(OpenApi)]
 #[openapi(
     info(title = "pand", description = "The Pan daemon: every media store on this machine, one door. This document IS the interface spec."),
-    paths(health, whoami, stores, deliver, deliver_to, get_media, get_thumbnail, get_embedding, delete_media, get_facts, get_state, set_fields, unset_fields, query, search, similar_faces, rebuild_index, store_embeddings, store_images_changed, store_sparql_get, store_sparql_post,
+    paths(health, whoami, stores, deliver, deliver_to, get_media, get_thumbnail, get_embedding, delete_media, delete_plan, store_trash, empty_store_trash, restore_trashed, get_facts, get_state, set_fields, unset_fields, query, search, similar_faces, rebuild_index, store_embeddings, store_images_changed, store_sparql_get, store_sparql_post,
           imagesets, store_imagesets, create_imageset, create_store_imageset, get_imageset, delete_imageset, imageset_add, imageset_remove,
           videosets, store_videosets, create_videoset, create_store_videoset, get_videoset, delete_videoset, videoset_add, videoset_remove, imageset_set, videoset_set, rename_namespace, retype_dates, redo, add_xmp),
-    components(schemas(HealthResponse, WhoAmI, StoreInfo, IndexInfo, Delivered, FactsResponse, StageStatus, StateResponse, QueryBody, SearchBody, SearchResponse, Hit, FaceHit, SimilarFacesResponse, IndexRebuildResponse, ErrorBody,
+    components(schemas(HealthResponse, WhoAmI, TrashedOut, RestoredOut, StoreInfo, IndexInfo, Delivered, FactsResponse, StageStatus, StateResponse, QueryBody, SearchBody, SearchResponse, Hit, FaceHit, SimilarFacesResponse, IndexRebuildResponse, ErrorBody,
                        ImageSetResponse, ImageSetDeleted, ImageSetCreateBody, ImageSetMemberBody, ImageSetSetBody, RenameNamespaceBody, RenameNamespaceResponse, RetypeDatesResponse, RetypedDatesOut, RedoBody, RedoResponse)),
     tags(
         (name = "meta", description = "Daemon + store status"),
@@ -2261,6 +2406,9 @@ pub fn router(d: Shared) -> Router {
         .route("/media/{id}", get(get_media).delete(delete_media))
         .route("/media/{id}/thumbnail", get(get_thumbnail))
         .route("/media/{id}/embedding", get(get_embedding))
+        .route("/media/{id}/delete-plan", get(delete_plan))
+        .route("/trash/{id}/restore", post(restore_trashed))
+        .route("/stores/{id}/trash", get(store_trash).delete(empty_store_trash))
         .route("/media/{id}/facts", get(get_facts))
         .route("/media/{id}/state", get(get_state))
         .route("/media/{id}/set", post(set_fields))

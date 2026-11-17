@@ -584,6 +584,48 @@ It is never required and pand never makes one up.
 A title does not replace the id. The id is still the set's address; the
 title is what a person reads.
 
+## Deleting, and the trash
+
+Deleting an image or a video moves it to its store's trash (2026-11-17).
+From outside it is gone at once: `GET /media/{id}` answers 404, and no
+search, query or set finds it. On disk it waits in
+`<store>/_ignore/trash/<id>/` for 30 days, and can be brought back.
+
+| to | command | route |
+|---|---|---|
+| see what a delete would move, changing nothing | `pan delete-plan '<pan/Image/id>' …` | `GET /media/{id}/delete-plan` |
+| delete | `pan delete '<pan/Image/id>' …` | `DELETE /media/{id}` |
+| see what is in the trash | `pan trash list [<user-id>]` | `GET /stores/{id}/trash` |
+| bring one back | `pan trash restore '<pan/Image/id>' …` | `POST /trash/{id}/restore` |
+| remove a store's trash from disk now | `pan trash empty <user-id>` | `DELETE /stores/{id}/trash` |
+
+**What a delete takes.** Everything that exists only because of that one
+media object: the file, the file as it arrived when Pan converted it to
+PNG (`img/original/`), the thumbnail, every file a stage wrote (captions,
+vectors, pose, depth, regions, faces), every statement in the graph about
+it and its records, its set memberships, and its entries in the search
+indexes. When pand knows who is calling, the trash notes who asked.
+
+**What it does not touch.** Anything else that points at the deleted
+object: another image's `pan:relatedToId` to it, or a reference held
+outside Pan. Those keep pointing, at something that now answers 404.
+
+**When it is really gone.** After `trash_keep_days` (a line in
+`config.yml`, 30 when absent) pand removes it from disk, at start and once
+a day. `pan trash empty` does the same for a whole store at once and asks
+for the store id back first. Either way every file goes; nothing is kept.
+
+**Restoring** is a recovery, like restoring from a backup. The object's
+own files, statements and search entries come back as they were. Nothing
+is repaired around it: if a set it belonged to was deleted meanwhile, the
+answer names that set under `missing_sets` and the link leads nowhere.
+Restore is refused, with nothing changed, if the id or a file's place is
+in use again.
+
+A deleted object's trash folder holds `trashed.json` (what it was, when,
+who), `statements.nq` (its statements), `files/` (each file at the path it
+had) and `vectors/` (its search vectors). The trash is not in the graph.
+
 ## Who is calling
 
 Pan does not need to know who is calling it, and by default it does not
