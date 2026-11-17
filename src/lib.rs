@@ -994,6 +994,8 @@ mod ontology_copy_tests {
                    PREFIX owl: <http://www.w3.org/2002/07/owl#> \
                    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
         assert!(ask(&format!("{pre} ASK {{ pan:Node rdfs:subClassOf s:Thing }}")));
+        // pan.ttl 0.4.29: a query, under the base's.
+        assert!(ask(&format!("{pre} ASK {{ pan:Query rdfs:subClassOf s:Query , pan:Node }}")));
         for (pan, base) in [
             ("id", "id"),
             ("createdDate", "createdDate"),
@@ -1001,10 +1003,11 @@ mod ontology_copy_tests {
             ("relatedToId", "relatedToId"),
             ("description", "description"),
             ("title", "title"),
+            ("sparql", "sparql"),
         ] {
             assert!(
                 ask(&format!(
-                    "{pre} ASK {{ pan:{pan} owl:equivalentProperty s:{base} . s:{base} rdfs:domain s:Thing }}"
+                    "{pre} ASK {{ pan:{pan} owl:equivalentProperty s:{base} . s:{base} rdfs:domain ?base_class }}"
                 )),
                 "pan:{pan}"
             );
