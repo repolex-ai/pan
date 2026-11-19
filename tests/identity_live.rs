@@ -116,7 +116,9 @@ fn the_subtexture_provider_names_the_caller_and_refuses_only_a_broken_token() {
     for bad in [token("elsewhere"), "nonsense".to_string()] {
         let (status, challenge, body) = get(port, "/stores", Some(&bad));
         assert_eq!(status, 401, "{body}");
-        assert_eq!(challenge.as_deref(), Some("Bearer error=\"invalid_token\""));
+        // The challenge every Subtexture daemon sends (RFC 6750), with the reason.
+        let challenge = challenge.unwrap_or_default();
+        assert!(challenge.starts_with("Bearer realm=\"subtexture\", error=\"invalid_token\", error_description=\""), "{challenge}");
         assert!(body["error"].as_str().unwrap().contains("was not accepted"), "{body}");
     }
 }

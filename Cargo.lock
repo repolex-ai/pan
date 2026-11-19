@@ -1498,6 +1498,7 @@ dependencies = [
  "sha2 0.10.9",
  "spargebra",
  "tempfile",
+ "tessera",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -2385,6 +2386,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "tessera"
+version = "0.1.0"
+source = "git+https://github.com/repolex-ai/tessera?rev=7839d0e#7839d0e05ac8dee5b7fdd12ab882aadb293136a5"
+dependencies = [
+ "base64",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

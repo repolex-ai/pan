@@ -561,7 +561,7 @@ async fn identify(
         }
         Err(why) => (
             StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"")],
+            [(header::WWW_AUTHENTICATE, tessera::www_authenticate_invalid_token(&why))],
             Json(ErrorBody {
                 error: format!(
                     "the token in the Authorization header was not accepted: {why}. \
