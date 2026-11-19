@@ -55,8 +55,8 @@ pub struct IdentityYml {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     /// Who the request is for, as the provider names them. For `subtexture`
-    /// this is the identity's IRI,
-    /// `https://repolex.ai/soul/Soul/<first commit hash>`.
+    /// this is the identity's IRI, exactly as the machine's key list gives
+    /// it for the key that signed.
     pub subject: String,
     /// The service acting for them, by its name (`subtexture-ui`), when the
     /// request came through one. Absent when an identity acts for itself.
@@ -86,7 +86,8 @@ pub enum Identity {
 
 /// Subtexture tokens are made for this audience and no other.
 const SUBTEXTURE_AUDIENCE: &str = "subtexture";
-/// A Subtexture token's subject is this followed by the key's id.
+/// On a key list written before keys carried their own `sub`, a Subtexture
+/// token's subject is this followed by the key's id.
 const SUBTEXTURE_SUBJECT: &str = "https://repolex.ai/soul/Soul/";
 /// A token dated this far ahead of pand's clock is still accepted.
 const SKEW_SECS: u64 = 60;
@@ -179,6 +180,19 @@ struct Jwk {
     crv: String,
     kid: String,
     x: String,
+    /// The address a token or grant signed by this key must carry, written
+    /// by git-lex (goodlux, 2026-11-19). pand compares against it and never
+    /// builds the address itself, so a change of address shape needs nothing
+    /// here. Absent only on a key list older than that.
+    #[serde(default)]
+    sub: Option<String>,
+}
+
+impl Jwk {
+    /// The address this key's owner goes by.
+    fn subject(&self) -> String {
+        self.sub.clone().unwrap_or_else(|| format!("{SUBTEXTURE_SUBJECT}{}", self.kid))
+    }
 }
 
 #[derive(Deserialize)]
@@ -329,7 +343,8 @@ fn dates(iat: u64, exp: u64, now: u64, min: u64, max: u64, what: &str, allowed: 
 /// 1. The signature type is EdDSA, fixed here, never taken from the token.
 /// 2. The header's `kid` only selects which listed key to try.
 /// 3. The signature verifies with that key.
-/// 4. `sub` is the agent that key belongs to.
+/// 4. `sub` is the agent that key belongs to: the key's own `sub` on the
+///    machine's list.
 /// 5. `iat` is not in the future, `exp` is, and they are at most a day apart.
 /// 6. `aud` is `subtexture`.
 fn verify_subtexture(token: &str, jwks: &Jwks, grants: &Path, now: u64) -> std::result::Result<Caller, String> {
@@ -347,7 +362,7 @@ fn verify_subtexture(token: &str, jwks: &Jwks, grants: &Path, now: u64) -> std::
     signed_by(&key, &p, "token", "the signature does not match the listed key for this agent")?;
     let claims: Claims =
         serde_json::from_slice(&p.claims).map_err(|e| format!("the token's claims are incomplete: {e}"))?;
-    if claims.sub != format!("{SUBTEXTURE_SUBJECT}{}", jwk.kid) {
+    if claims.sub != jwk.subject() {
         return Err("the token says it is a different agent than the one whose key signed it".into());
     }
     dates(claims.iat, claims.exp, now, 0, MAX_LIFETIME_SECS, "token", "within the 24 hours allowed")?;
@@ -393,7 +408,7 @@ fn verify_service(p: &Parts, jwks: &Jwks, grants: &Path, now: u64) -> std::resul
     signed_by(&key, &g, "grant", "the grant's signature does not match the listed key of the one it says granted it")?;
     let terms: GrantClaims =
         serde_json::from_slice(&g.claims).map_err(|e| format!("the grant's claims are incomplete: {e}"))?;
-    if terms.sub != format!("{SUBTEXTURE_SUBJECT}{}", jwk.kid) || terms.iss != terms.sub {
+    if terms.sub != jwk.subject() || terms.iss != terms.sub {
         return Err("the grant says it is from a different identity than the one whose key signed it".into());
     }
     dates(terms.iat, terms.exp, now, MIN_GRANT_SECS, MAX_GRANT_SECS, "grant", "between the 2 and 366 days allowed")?;
@@ -623,6 +638,39 @@ mod tests {
         assert!(check_with(&good_acting(), &l).unwrap_err().contains("ended"));
         // No list of grants on this machine at all.
         assert!(check(&good_acting()).unwrap_err().contains("list of grants"));
+    }
+
+    /// The key list as git-lex writes it once a key carries its own address.
+    fn jwks_with_sub(sub: &str) -> Jwks {
+        let x = URL_SAFE_NO_PAD.encode(key().verifying_key().as_bytes());
+        serde_json::from_str(&format!(
+            r#"{{"keys":[{{"alg":"EdDSA","crv":"Ed25519","kid":"{KID}","kty":"OKP","use":"sig","x":"{x}","sub":"{sub}","username":"w4r3z"}}]}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_address_a_token_must_carry_is_the_one_listed_with_its_key() {
+        let named = "https://repolex.ai/soul/Soul/w4r3z";
+        let jwks = jwks_with_sub(named);
+        let nowhere = Path::new("/nowhere/grants.json");
+        // The listed address is accepted and is what the caller is known by.
+        let t = sign(&header(), &claims(named, "subtexture", NOW - 10, NOW + 3600), &key());
+        assert_eq!(verify_subtexture(&t, &jwks, nowhere, NOW).unwrap().subject, named);
+        // The address built from the key's id is no longer this agent's.
+        assert!(verify_subtexture(&good(), &jwks, nowhere, NOW).unwrap_err().contains("different agent"));
+        // And a key list with no address on the key still means the old one.
+        assert!(check(&t).unwrap_err().contains("different agent"));
+        assert_eq!(check(&good()).unwrap().subject, me());
+    }
+
+    #[test]
+    fn a_grant_signed_under_the_old_address_is_refused_once_the_key_lists_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let grants = grants_file(dir.path(), "g1", &x_of(&service_key()), false);
+        assert!(check_with(&good_acting(), &grants).is_ok());
+        let jwks = jwks_with_sub("https://repolex.ai/soul/Soul/w4r3z");
+        assert!(verify_subtexture(&good_acting(), &jwks, &grants, NOW).unwrap_err().contains("different identity"));
     }
 
     #[test]
