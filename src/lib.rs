@@ -81,6 +81,27 @@ pub const PAN_ONTOLOGY_TTL: &str = include_str!("../ontology/pan.ttl");
 /// (goodlux, 2026-11-16): pan.ttl names subtexture: and nothing else.
 pub const SUBTEXTURE_ONTOLOGY_TTL: &str = include_str!("../ontology/subtexture.ttl");
 
+/// The names of the base ontology. Nothing is stored under them: they are
+/// what a question may be asked in, and Pan answers from its own spellings.
+pub const SHARED_NAMES_NS: &str = "https://repolex.ai/ontology/subtexture/";
+
+/// What each shared name, and each Pan class with subclasses, is asked as.
+/// Built once, from the two ontology files compiled into this binary and
+/// from nothing a store holds, so it cannot go stale as data is written.
+pub fn shared_names() -> &'static calamus::Index {
+    static INDEX: std::sync::OnceLock<calamus::Index> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        calamus::Index::from_turtle(&[SUBTEXTURE_ONTOLOGY_TTL, PAN_ONTOLOGY_TTL], &[SHARED_NAMES_NS])
+            .expect("the ontology compiled into pand is read by the shared query crate (a test holds this)")
+    })
+}
+
+/// A graph a caller names under this address holds an ontology, and a
+/// question put to it is about the declarations themselves: left as written.
+fn rewrite_options() -> calamus::Options {
+    calamus::Options { ontology_graph_prefixes: vec!["https://repolex.ai/ontology/".into()], ontology_graphs: vec![] }
+}
+
 /// The `owl:versionInfo` of the compiled-in ontology ("0.3.5"), or "?" if the
 /// header ever loses it.
 pub fn ontology_version() -> &'static str {
@@ -3661,6 +3682,59 @@ impl Pan {
             .map_err(|e| anyhow!("SPARQL error: {e}"))
     }
 
+    /// A question from outside pand: the HTTP query routes and, through
+    /// them, the `pan query` command. It is the one place a query is changed
+    /// before it runs (goodlux, 2026-11-19). The shared crate calamus
+    /// rewrites it from the ontology, so `?s subtexture:title ?t` finds what
+    /// Pan stores as pan:title and `?m a pan:Media` finds every Image and
+    /// Video; oxigraph does not reason, and without this such a question
+    /// was answered with nothing and no error.
+    ///
+    /// pand's own working queries do NOT come through here. They use `query`,
+    /// are written in stored spellings, and must not change or slow down
+    /// when the ontology gains a name.
+    ///
+    /// Not done here: a saved query's parameters and the short addresses
+    /// that name another store. Pan declares no parameter yet and its stored
+    /// addresses do not carry a store's name yet.
+    ///
+    /// Besides the answer, the names the caller wrote as values inside an
+    /// expression (`FILTER(?p = subtexture:title)`) that the ontology has
+    /// other spellings for. Those are compared as written and will most
+    /// likely match nothing.
+    pub fn ask(
+        &self,
+        sparql: &str,
+        stop: Option<oxigraph::sparql::CancellationToken>,
+    ) -> Result<(QueryResults<'_>, Vec<String>)> {
+        let full = format!("{}{sparql}", self.asking_prologue());
+        let mut query = spargebra::SparqlParser::new()
+            .parse_query(&full)
+            .map_err(|e| anyhow!("SPARQL error: {e}"))?;
+        let report = calamus::rewrite(&mut query, shared_names(), &rewrite_options())
+            .map_err(|e| anyhow!("SPARQL error: invalid for this store: {e}"))?;
+        if report.changed() {
+            tracing::debug!(swapped = report.swapped, fanned_out = report.fanned_out, "query rewritten from the ontology");
+        }
+        let left: Vec<String> = report.left_as_written.iter().map(|n| n.as_str().to_string()).collect();
+        if !left.is_empty() {
+            tracing::info!(names = ?left, "a query compares against a shared name inside an expression; left as written");
+        }
+        let mut evaluator = SparqlEvaluator::new();
+        if let Some(stop) = stop {
+            evaluator = evaluator.with_cancellation_token(stop);
+        }
+        let mut prepared = evaluator.for_query(query);
+        prepared
+            .dataset_mut()
+            .set_default_graph(vec![crate::config::pan_graph()]);
+        let results = prepared
+            .on_store(&self.store)
+            .execute()
+            .map_err(|e| anyhow!("SPARQL error: {e}"))?;
+        Ok((results, left))
+    }
+
     /// Evaluate a query whose plain patterns read Pan's named graph. Every
     /// fact pand writes is in that one graph (goodlux, 2026-09-18), so a
     /// query with no GRAPH clause must see it; `GRAPH <pan/NamedGraph/pan>`
@@ -3688,6 +3762,12 @@ impl Pan {
             .on_store(&self.store)
             .execute()
             .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// The prefixes a question from outside may use without declaring them:
+    /// pand's own, and `subtexture:` for the shared names.
+    fn asking_prologue(&self) -> String {
+        format!("{}PREFIX subtexture: <{SHARED_NAMES_NS}>\n", self.prefix_prologue())
     }
 
     fn prefix_prologue(&self) -> String {
@@ -4894,5 +4974,235 @@ mod bulk_vector_tests {
         assert!(err.to_string().contains("RFC3339"), "{err}");
         // Another model's cursor sees nothing of this one.
         assert!(pan.embedded_since("other-model", "2000-01-01T00:00:00Z").unwrap().is_empty());
+    }
+}
+
+/// The shared query crate's conformance cases (calamus `tests/conformance.rs`,
+/// the numbered cases of the stack's rewriting spec), repeated against a Pan
+/// store with Pan's own two ontology files. Each case compares what a
+/// question from outside finds against what is stored.
+#[cfg(test)]
+mod shared_names_tests {
+    use super::*;
+    use oxigraph::io::RdfFormat;
+
+    fn tiny_png(seed: u8) -> Vec<u8> {
+        let mut img = image::RgbImage::new(2, 2);
+        img.put_pixel(0, 0, image::Rgb([seed, 1, 2]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    const P: &str = "https://repolex.ai/ontology/pan/";
+    const D: &str = "https://repolex.ai/pan/";
+
+    /// A store with two delivered images (everything pand writes for them)
+    /// and, beside them in Pan's graph, the shapes the cases need: a video,
+    /// a thing that is two kinds at once, a set, titles, an edge, a quoted
+    /// statement, and one thing of a class Pan does not declare.
+    fn store() -> (tempfile::TempDir, Pan, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let pan = Pan::open(dir.path()).unwrap();
+        let a = pan.put(&tiny_png(1), Some("image/png")).unwrap().iri;
+        let b = pan.put(&tiny_png(2), Some("image/png")).unwrap().iri;
+        let g = crate::config::PAN_GRAPH_IRI;
+        let data = format!(
+            r#"@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix pan: <{P}> .
+GRAPH <{g}> {{
+  <{a}> pan:title "first" ; pan:relatedToId <{b}> .
+  <{b}> pan:relatedToId <{D}Video/vid00001> .
+  <{D}Video/vid00001> a pan:Video ; pan:title "film" .
+  <{D}Image/both0001> a pan:Image , pan:Video .
+  <{D}ImageSet/set00001> a pan:ImageSet ; pan:title "a set" .
+  <https://repolex.ai/copia/Moment/m1> a <https://repolex.ai/ontology/copia/Moment> ; pan:title "not Pan's" .
+  _:was rdf:reifies <<( <{a}> pan:title "earlier" )>> .
+}}
+GRAPH <https://repolex.ai/ontology/pan> {{
+  <{D}Image/declared> <{SHARED_NAMES_NS}title> "as declared" .
+}}
+"#
+        );
+        pan.store.load_from_slice(RdfFormat::TriG, data.as_bytes()).unwrap();
+        (dir, pan, a, b)
+    }
+
+    fn table(results: QueryResults<'_>) -> (Vec<String>, Vec<String>) {
+        match results {
+            QueryResults::Solutions(sols) => {
+                let columns: Vec<String> = sols.variables().iter().map(|v| v.as_str().to_string()).collect();
+                let mut rows: Vec<String> = sols
+                    .map(|s| {
+                        let s = s.unwrap();
+                        columns.iter().map(|c| s.get(c.as_str()).map(|t| t.to_string()).unwrap_or_default()).collect::<Vec<_>>().join(" | ")
+                    })
+                    .collect();
+                rows.sort();
+                (columns, rows)
+            }
+            QueryResults::Boolean(b) => (vec![], vec![b.to_string()]),
+            QueryResults::Graph(_) => panic!("a graph"),
+        }
+    }
+
+    /// What a question from outside finds.
+    fn asked(pan: &Pan, sparql: &str) -> Vec<String> {
+        table(pan.ask(sparql, None).unwrap().0).1
+    }
+
+    /// What is stored, asked in stored spellings and changed by nothing.
+    fn stored(pan: &Pan, sparql: &str) -> Vec<String> {
+        table(pan.query(sparql).unwrap()).1
+    }
+
+    #[test]
+    fn the_index_is_built_from_the_two_files_in_the_binary() {
+        let (properties, classes) = shared_names().len();
+        assert!(properties >= 7 && classes >= 5, "{properties} properties, {classes} classes");
+    }
+
+    #[test]
+    fn case_1_a_shared_property_with_one_spelling_in_pan_finds_what_pan_stores() {
+        let (_d, pan, ..) = store();
+        for name in ["id", "createdDate", "title", "relatedToId"] {
+            let found = asked(&pan, &format!("SELECT ?s ?o WHERE {{ ?s subtexture:{name} ?o }}"));
+            assert!(!found.is_empty(), "{name}");
+            assert_eq!(found, stored(&pan, &format!("SELECT ?s ?o WHERE {{ ?s pan:{name} ?o }}")), "{name}");
+        }
+    }
+
+    #[test]
+    fn case_2_a_shared_property_in_a_path_walks_the_stored_edges() {
+        let (_d, pan, a, _b) = store();
+        let found = asked(&pan, &format!("SELECT ?o WHERE {{ <{a}> subtexture:relatedToId+ ?o }}"));
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found, stored(&pan, &format!("SELECT ?o WHERE {{ <{a}> pan:relatedToId+ ?o }}")));
+    }
+
+    #[test]
+    fn case_3_a_shared_property_pan_has_no_spelling_for_is_a_clean_empty_answer() {
+        let (_d, pan, ..) = store();
+        assert!(asked(&pan, "SELECT ?s ?o WHERE { ?s subtexture:abstract ?o }").is_empty());
+    }
+
+    #[test]
+    fn case_4_the_root_class_finds_every_pan_thing_and_nothing_else() {
+        let (_d, pan, a, b) = store();
+        let found = asked(&pan, "SELECT ?s WHERE { ?s a subtexture:Thing }");
+        for must in [a.as_str(), b.as_str(), &format!("{D}Video/vid00001"), &format!("{D}ImageSet/set00001"), &format!("{D}Image/both0001")] {
+            assert_eq!(found.iter().filter(|r| r.contains(must)).count(), 1, "{must} in {found:?}");
+        }
+        assert!(!found.iter().any(|r| r.contains("copia/Moment")), "{found:?}");
+    }
+
+    #[test]
+    fn case_5_a_class_in_the_middle_finds_its_subclasses_each_thing_once() {
+        let (_d, pan, a, b) = store();
+        let found = asked(&pan, "SELECT ?m WHERE { ?m a pan:Media }");
+        let want: Vec<String> = {
+            let mut w = vec![format!("<{a}>"), format!("<{b}>"), format!("<{D}Video/vid00001>"), format!("<{D}Image/both0001>")];
+            w.sort();
+            w
+        };
+        assert_eq!(found, want);
+        assert_eq!(asked(&pan, "SELECT ?s WHERE { ?s a subtexture:Set }"), vec![format!("<{D}ImageSet/set00001>")]);
+    }
+
+    #[test]
+    fn case_6_an_unbound_property_or_class_returns_only_what_is_stored() {
+        let (_d, pan, a, _b) = store();
+        for q in [format!("SELECT ?p ?o WHERE {{ <{a}> ?p ?o }}"), "SELECT ?s ?c WHERE { ?s a ?c }".to_string()] {
+            let found = asked(&pan, &q);
+            assert_eq!(found, stored(&pan, &q));
+            assert!(!found.iter().any(|r| r.contains(SHARED_NAMES_NS)), "{found:?}");
+        }
+    }
+
+    /// Cases 7 and 8 and the CONSTRUCT template are about what is NOT
+    /// touched, read off the prepared query itself.
+    fn prepared(pan: &Pan, sparql: &str) -> String {
+        let mut q = spargebra::SparqlParser::new().parse_query(&format!("{}{sparql}", pan.asking_prologue())).unwrap();
+        calamus::rewrite(&mut q, shared_names(), &rewrite_options()).unwrap();
+        q.to_string()
+    }
+
+    #[test]
+    fn case_7_a_service_block_is_passed_on_as_written() {
+        let (_d, pan, ..) = store();
+        let q = prepared(&pan, "SELECT ?s WHERE { ?s subtexture:title ?t . SERVICE <http://elsewhere.example/sparql> { ?s subtexture:title ?u } }");
+        assert_eq!(q.matches(&format!("{SHARED_NAMES_NS}title")).count(), 1, "{q}");
+        assert_eq!(q.matches(&format!("{P}title")).count(), 1, "{q}");
+    }
+
+    #[test]
+    fn case_8_a_graph_that_holds_an_ontology_is_read_as_written() {
+        let (_d, pan, ..) = store();
+        let found = asked(&pan, "SELECT ?s ?t WHERE { GRAPH <https://repolex.ai/ontology/pan> { ?s subtexture:title ?t } }");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("as declared"));
+    }
+
+    #[test]
+    fn case_9_a_shared_name_inside_a_quoted_statement_is_rewritten() {
+        let (_d, pan, a, _b) = store();
+        let found = asked(&pan, "SELECT ?s ?t WHERE { ?r rdf:reifies <<( ?s subtexture:title ?t )>> }");
+        assert_eq!(found, vec![format!("<{a}> | \"earlier\"")]);
+    }
+
+    #[test]
+    fn case_10_nothing_invented_for_a_fan_out_is_in_the_answer() {
+        let (_d, pan, ..) = store();
+        let (columns, rows) = table(pan.ask("SELECT * WHERE { ?m a pan:Media ; pan:title ?t }", None).unwrap().0);
+        assert_eq!(columns, vec!["m", "t"]);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+    }
+
+    #[test]
+    fn exists_is_rewritten_and_a_construct_template_is_not() {
+        let (_d, pan, a, _b) = store();
+        let found = asked(&pan, "SELECT ?s WHERE { ?s a pan:Image FILTER EXISTS { ?s subtexture:title ?t } }");
+        assert_eq!(found, vec![format!("<{a}>")]);
+        let q = prepared(&pan, "CONSTRUCT { ?s subtexture:title ?t } WHERE { ?s subtexture:title ?t }");
+        assert_eq!(q.matches(&format!("{SHARED_NAMES_NS}title")).count(), 1, "{q}");
+    }
+
+    #[test]
+    fn a_shared_name_compared_inside_an_expression_is_reported_not_rewritten() {
+        let (_d, pan, ..) = store();
+        let (results, left) = pan.ask("SELECT ?s WHERE { ?s ?p ?o FILTER(?p = subtexture:title) }", None).unwrap();
+        assert!(table(results).1.is_empty());
+        assert_eq!(left, vec![format!("{SHARED_NAMES_NS}title")]);
+    }
+
+    /// The index drops shared names from every answer, so a stored one would
+    /// be hidden. pand writes none: not for a delivered image, not for a set.
+    #[test]
+    fn nothing_pand_writes_uses_a_shared_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let pan = Pan::open(dir.path()).unwrap();
+        pan.put(&tiny_png(1), Some("image/png")).unwrap();
+        pan.put(&tiny_png(2), Some("image/png")).unwrap();
+        assert!(pan.store.len().unwrap() > 0);
+        for q in pan.store.iter() {
+            let q = q.unwrap().to_string();
+            assert!(!q.contains(SHARED_NAMES_NS), "{q}");
+        }
+    }
+
+    #[test]
+    fn pands_own_queries_are_not_rewritten_and_a_gone_caller_still_stops_a_question() {
+        let (_d, pan, ..) = store();
+        // `query` is the working path: a shared name there finds nothing.
+        assert!(stored(&pan, &format!("SELECT ?s WHERE {{ ?s <{SHARED_NAMES_NS}title> ?t }}")).is_empty());
+        let stop = oxigraph::sparql::CancellationToken::new();
+        stop.cancel();
+        let ran = pan.ask("SELECT * WHERE { ?s ?p ?o . ?a ?b ?c }", Some(stop)).and_then(|(r, _)| match r {
+            QueryResults::Solutions(sols) => sols.map(|s| s.map(|_| ()).map_err(|e| anyhow!("{e}"))).collect::<Result<Vec<()>>>(),
+            _ => Ok(vec![]),
+        });
+        assert!(ran.unwrap_err().to_string().to_lowercase().contains("cancel"));
     }
 }

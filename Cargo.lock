@@ -210,6 +210,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "calamus"
+version = "0.1.1"
+source = "git+https://github.com/repolex-ai/calamus?rev=00d5e5a#00d5e5acd0ec4d2e55c9afe809052c3030dae73e"
+dependencies = [
+ "oxrdf",
+ "oxttl",
+ "spargebra",
+]
+
+[[package]]
 name = "cc"
 version = "1.2.67"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1471,6 +1481,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64",
+ "calamus",
  "chrono",
  "crc32fast",
  "ed25519-dalek",
@@ -1485,6 +1496,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
+ "spargebra",
  "tempfile",
  "tokio",
  "tokio-stream",

@@ -1321,7 +1321,7 @@ async fn get_state(
     responses((status = 200, description = "W3C sparql-results+json (SELECT/ASK) or N-Triples (CONSTRUCT/DESCRIBE)"), (status = 400, body = ErrorBody)))]
 async fn query(State(d): State<Shared>, Json(body): Json<QueryBody>) -> Result<Response, ApiError> {
     let store = d.store_for(body.store.as_deref()).map_err(map_err)?;
-    let results = store.pan.query(&body.query).map_err(map_err)?;
+    let (results, _left) = store.pan.ask(&body.query, None).map_err(map_err)?;
     serialize_results(results)
 }
 
@@ -1452,7 +1452,7 @@ async fn run_sparql(d: &Daemon, id: &str, sparql: &str) -> Result<Response, ApiE
     let _guard = CancelOnDrop(stop.clone());
     let sparql = sparql.to_string();
     tokio::task::spawn_blocking(move || {
-        let results = store.pan.query_until(&sparql, stop).map_err(map_err)?;
+        let (results, _left) = store.pan.ask(&sparql, Some(stop)).map_err(map_err)?;
         serialize_results(results)
     })
     .await
