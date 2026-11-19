@@ -5064,6 +5064,18 @@ GRAPH <https://repolex.ai/ontology/pan> {{
         assert!(properties >= 7 && classes >= 5, "{properties} properties, {classes} classes");
     }
 
+    /// calamus 0.1.2. A name stored under several names (pan:Media is an image or a video), asked for
+    /// inside GRAPH ?g with nothing else in the block, came back with ?g
+    /// empty and no error.
+    #[test]
+    fn a_name_with_several_spellings_inside_graph_g_still_says_which_graph() {
+        let (_d, pan, ..) = store();
+        let found = asked(&pan, "SELECT ?g ?x WHERE { GRAPH ?g { ?x a pan:Media } }");
+        assert!(found.len() >= 4, "{found:?}");
+        let graph = format!("<{}> | ", crate::config::PAN_GRAPH_IRI);
+        assert!(found.iter().all(|row| row.starts_with(&graph)), "{found:?}");
+    }
+
     #[test]
     fn case_1_a_shared_property_with_one_spelling_in_pan_finds_what_pan_stores() {
         let (_d, pan, ..) = store();
