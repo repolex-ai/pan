@@ -151,7 +151,7 @@ are idle.
 
 ```yaml
 stores:                                  # every store this daemon serves, in priority order
-  - /Users/me/repos/squad/agent-a        # a soul repo: store at <repo>/.pan, id = the repo's genesis SHA
+  - /Users/me/repos/squad/agent-a        # a soul repo: store at <repo>/.pan, named by the username: in its .lex/repo.yml
   - ~/.pan                               # a bare store: id from its own pan.yml
 default: ~/.pan                          # where `pan put <file>` lands when no store is named
 media_volume: /Volumes/p02/_pan          # media root = <volume>/<6-char id>/pan; omit to keep media in the store
@@ -189,7 +189,7 @@ current local day. The line holds what happened, never what was sent or
 said: no image bytes, no answer text.
 
 ```json
-{"time":"2026-09-16T10:42:07.318-07:00","store":"700c5bd4a969723107c1b92b83c0f1ec1497d9d4","id":"ygjjmvkw","stage":"caption","model":"qwen/qwen3.8-27b","url":"http://127.0.0.1:1215/percept/vlm","request_bytes":812344,"status":200,"latency_ms":9412,"response_bytes":3120,"outcome":"recorded","error":null}
+{"time":"2026-09-16T10:42:07.318-07:00","store":"s3lk13","id":"ygjjmvkw","stage":"caption","model":"qwen/qwen3.8-27b","url":"http://127.0.0.1:1215/percept/vlm","request_bytes":812344,"status":200,"latency_ms":9412,"response_bytes":3120,"outcome":"recorded","error":null}
 ```
 
 - `status` is the HTTP status, or null when no answer came back at all.
@@ -423,7 +423,7 @@ then failed with the index library's own words. A damaged index now fails
 its first write with the file's path and this:
 
 ```
-POST /stores/700c5b/indexes/buffalo-l/rebuild
+POST /stores/s3lk13/indexes/buffalo-l/rebuild
 ```
 
 That reads every record in the graph whose `pan:model` is the index name
@@ -456,7 +456,7 @@ written after that; nothing is backfilled.
 A reader that caches a store's images asks what changed:
 
 ```
-GET /stores/700c5b/images?since=2026-11-06T08:00:00-08:00
+GET /stores/s3lk13/images?since=2026-11-06T08:00:00-08:00
 ```
 
 The answer is one JSON object: `snapshot`, pand's instant to send back as
@@ -492,8 +492,8 @@ letters, digits, `-` and `_`, 1 to 200 characters, and must not already be
 a media id or a set of either kind: a taken id is answered 409, a malformed
 one 400, and nothing is written. Without an id the set gets a random
 eight-character one. On the command line a store comes first, `pan videoset
-create <user-id> <id> "<description>"`; a store id in the id's place is
-refused by name rather than becoming a set called `700c5b`.
+create <user> <id> "<description>"`; a store's name in the id's place is
+refused by name rather than becoming a set called `s3lk13`.
 
 A set is destroyed with `pan imageset delete '<pan/ImageSet/id>'`, or
 `DELETE /imagesets/{id}` over HTTP. Every member's link to the set is
@@ -595,9 +595,9 @@ search, query or set finds it. On disk it waits in
 |---|---|---|
 | see what a delete would move, changing nothing | `pan delete-plan '<pan/Image/id>' …` | `GET /media/{id}/delete-plan` |
 | delete | `pan delete '<pan/Image/id>' …` | `DELETE /media/{id}` |
-| see what is in the trash | `pan trash list [<user-id>]` | `GET /stores/{id}/trash` |
+| see what is in the trash | `pan trash list [<user>]` | `GET /stores/{id}/trash` |
 | bring one back | `pan trash restore '<pan/Image/id>' …` | `POST /trash/{id}/restore` |
-| remove a store's trash from disk now | `pan trash empty <user-id>` | `DELETE /stores/{id}/trash` |
+| remove a store's trash from disk now | `pan trash empty <user>` | `DELETE /stores/{id}/trash` |
 
 **What a delete takes.** Everything that exists only because of that one
 media object: the file, the file as it arrived when Pan converted it to
@@ -613,7 +613,7 @@ outside Pan. Those keep pointing, at something that now answers 404.
 **When it is really gone.** After `trash_keep_days` (a line in
 `config.yml`, 30 when absent) pand removes it from disk, at start and once
 a day. `pan trash empty` does the same for a whole store at once and asks
-for the store id back first. Either way every file goes; nothing is kept.
+for the store's name back first. Either way every file goes; nothing is kept.
 
 **Restoring** is a recovery, like restoring from a backup. The object's
 own files, statements and search entries come back as they were. Nothing

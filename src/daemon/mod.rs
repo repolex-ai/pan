@@ -99,7 +99,7 @@ impl Daemon {
             if e.is_repo {
                 warn_if_not_ignored(&e.declared);
             }
-            let media_root = cfg.media_root_for(&e.id);
+            let media_root = cfg.media_root_for(&e.folder);
             let pan = Pan::open_with(&e.root, &e.id, media_root.as_deref())
                 .with_context(|| format!("open store {} at {}", e.id, e.root.display()))?;
             // The Instance is whatever pand is running over: every store it
@@ -149,14 +149,11 @@ impl Daemon {
         })
     }
 
-    /// The store with this id. The id is six characters (goodlux,
-    /// 2026-09-18), and a caller that still names a store by the whole genesis
-    /// SHA — Horae sends the soul's identity as git-lex wrote it — is cut to
-    /// the same six and lands in the same store. Pan never writes the long
-    /// form anywhere; it only answers to it.
-    pub fn store(&self, id: &str) -> Option<Arc<StoreHandle>> {
-        let id = crate::daemon::registry::store_id(id).ok()?;
-        self.stores.iter().find(|s| s.entry.id == id).cloned()
+    /// The store with this name, exactly as written: a soul's user name
+    /// (`s3lk13`), or a bare store's own name. Nothing else answers: not the
+    /// genesis hash and not any cut of it (goodlux, 2026-11-20).
+    pub fn store(&self, name: &str) -> Option<Arc<StoreHandle>> {
+        self.stores.iter().find(|s| s.entry.id == name).cloned()
     }
 
     /// The store a request means: the named one, or the default when none is
@@ -168,7 +165,14 @@ impl Daemon {
             None | Some("") => self
                 .store(&self.default_id)
                 .ok_or_else(|| anyhow!("default store missing")),
-            Some(id) => self.store(id).ok_or_else(|| anyhow!("unknown store: {id}")),
+            Some(name) => self.store(name).ok_or_else(|| {
+                let known: Vec<&str> = self.stores.iter().map(|s| s.entry.id.as_str()).collect();
+                anyhow!(
+                    "there is no store named {name}. A store is named by its soul's user name; \
+                     the stores here are: {}",
+                    known.join(", ")
+                )
+            }),
         }
     }
 
@@ -316,5 +320,50 @@ mod hold_tests {
             d.last_attempt("s", "img", "pose").unwrap().terminal,
             "and still says what kind of failure it was"
         );
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    /// A soul's store answers to its user name and to nothing else: not the
+    /// genesis hash, not six characters of it (goodlux, 2026-11-20). The
+    /// store node in the graph carries the same name.
+    #[test]
+    fn a_soul_store_answers_to_its_username_and_never_to_its_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("soul");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join(".lex")).unwrap();
+        std::fs::write(
+            repo.join(".lex/repo.yml"),
+            "squad: testsquad\nusername: s3lk13\ngenesis_sha: 700c5bd4a969723107c1b92b83c0f1ec1497d9d4\n",
+        )
+        .unwrap();
+        let cfg_path = dir.path().join("config.yml");
+        std::fs::write(&cfg_path, format!("stores:\n  - {}\n", repo.display())).unwrap();
+        let d = Daemon::open(DaemonConfig::load_from(&cfg_path).unwrap()).unwrap();
+
+        assert_eq!(d.default_id, "s3lk13");
+        assert!(d.store_for(Some("s3lk13")).is_ok());
+        for hash in ["700c5b", "700c5bd4a969723107c1b92b83c0f1ec1497d9d4"] {
+            let why = d.store_for(Some(hash)).err().expect("a hash names no store").to_string();
+            assert!(why.contains("there is no store named"), "{why}");
+            assert!(why.contains("s3lk13"), "the refusal lists the names: {why}");
+        }
+        let store = d.store_for(None).unwrap();
+        let named = match store
+            .pan
+            .query("SELECT ?s WHERE { ?s a pan:Store }")
+            .unwrap()
+        {
+            crate::QueryResults::Solutions(rows) => rows
+                .filter_map(|r| r.ok())
+                .filter_map(|r| r.get("s").map(|t| t.to_string()))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        assert_eq!(named, vec!["<https://repolex.ai/testsquad/s3lk13/pan/Store/s3lk13>".to_string()]);
     }
 }

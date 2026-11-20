@@ -1,23 +1,22 @@
 //! pan — the command line. A thin client of pand; it never touches a store's
 //! files or graph itself. Every answer it prints came from the graph.
 //!
-//!   pan put   [<user-id>] <file> [key=value …] → <pan/Image/id> or <pan/Video/id>; the fields set on it at once
+//!   pan put   [<user>] <file> [key=value …] → <pan/Image/id> or <pan/Video/id>; the fields set on it at once
 //!   pan info  <pan/Image/id>         → the facts the graph holds about it
 //!   pan state <pan/Image/id>         → what has been done to it (per stage)
-//!   pan query [<user-id>] "<sparql>" → W3C results JSON
+//!   pan query [<user>] "<sparql>" → W3C results JSON
 //!   pan stores                       → the stores this machine's pand manages
 //!   pan set   <pan/Image/id> key=value … → write any fact pan.ttl declares on an image (rating=4 isPicked=true)
 //!   pan unset <pan/Image/id> key …       → remove them
 //!   pan redo  <pan/Image/id> embed
-//!   pan imageset create [<user-id>] [<id>] "<description>" → <pan/ImageSet/id>; <id> is the name
-//!   pan imageset list   [<user-id>]                 → every set in the store
+//!   pan imageset create [<user>] [<id>] "<description>" → <pan/ImageSet/id>; <id> is the name
+//!   pan imageset list   [<user>]                 → every set in the store
 //!   pan imageset show   <pan/ImageSet/id>           → its facts and its media
 //!   pan imageset add    <pan/ImageSet/id> <pan/Image/id>
 //!   pan imageset remove <pan/ImageSet/id> <pan/Image/id>
 //!
-//! `<user-id>` names a store by its six-character id (the start of a soul's
-//! genesis SHA, or of a bare store id);
-//! absent = pand's configured default. No flags.
+//! `<user>` names a store by its soul's user name (`s3lk13`), as `pan stores`
+//! lists it; absent = pand's configured default. No flags.
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::Path;
@@ -26,9 +25,10 @@ fn usage() -> ! {
     eprintln!(
         "pan {} — talks to pand\n\n\
          USAGE:\n  \
-           pan put   [<user-id>] <file> [key=value …]\n      \
+           pan put   [<user>] <file> [key=value …]\n      \
                Put an image or a video in the Pan. The file is sent as it is;\n      \
-               <user-id> is the six-character store id from `pan stores`, and\n      \
+               <user> is the store's name, its soul's user name (s3lk13), as\n      \
+               `pan stores` lists it;\n      \
                without it the file lands in pand's default store. Each key=value\n      \
                sets one field on the new media once it is in, the same as\n      \
                `pan set`: the keys are the properties pan.ttl declares on an\n      \
@@ -42,7 +42,7 @@ fn usage() -> ! {
                works wherever <pan/Image/id> does).\n  \
            pan state <pan/Image/id>\n      \
                Which stages have run for it and which are still queued.\n  \
-           pan query [<user-id>] \"<sparql>\"\n      \
+           pan query [<user>] \"<sparql>\"\n      \
                Run a SPARQL query against one store's graph; the default store\n      \
                when no store is named.\n  \
            pan stores\n      \
@@ -62,29 +62,29 @@ fn usage() -> ! {
                Delete images or videos. Each one leaves the Pan at once and is\n      \
                kept in its store's trash for 30 days, where `pan trash restore`\n      \
                can bring it back. After that it is removed from disk for good.\n  \
-           pan trash list [<user-id>]\n      \
+           pan trash list [<user>]\n      \
                What is in the trash, and when each item will be removed for\n      \
                good; every store when none is named.\n  \
            pan trash restore <pan/Image/id> [<pan/Video/id> …]\n      \
                Bring deleted media back: its file, its captions and other\n      \
                records, its place in search. A set it was in that has since\n      \
                been deleted is named, not remade.\n  \
-           pan trash empty <user-id>\n      \
+           pan trash empty <user>\n      \
                Remove everything in one store's trash from disk now. No undo.\n  \
            pan redo  <pan/Image/id> embed\n      \
                Run one stage again: caption, embed, segment, pose, depth or face.\n      \
                Images only; videos do not go through the stages.\n  \
-           pan imageset create [<user-id>] [<id>] \"<description>\"\n      \
+           pan imageset create [<user>] [<id>] \"<description>\"\n      \
                Start a set of images. <id> is the set's name and its address,\n      \
                <pan/ImageSet/<id>>: letters, digits, - and _, not already a\n      \
                media id or a set. Without one the set gets a random id. The\n      \
-               store id, when given, comes first.\n  \
+               store's name, when given, comes first.\n  \
            pan imageset set    <pan/ImageSet/id> title=\"<text>\" createdDate=<date> description=\"<text>\"\n      \
                Change a set's title, date or description, any of them. A title\n      \
                is one line of any text; title= with nothing after it removes it.\n      \
                The date is RFC3339 with a zone (2026-11-04T18:30:00-08:00); the\n      \
                images in the set are not touched.\n  \
-           pan imageset list   [<user-id>]\n      \
+           pan imageset list   [<user>]\n      \
                The sets in one store; the default store when none is named.\n  \
            pan imageset show   <pan/ImageSet/id>\n      \
                The images in a set.\n  \
@@ -440,7 +440,7 @@ fn main() -> Result<()> {
                 }
                 ("empty", [store]) => {
                     // Irreversible, so it says what it is about to do and
-                    // asks for the store id back, as deleting a set does.
+                    // asks for the store's name back, as deleting a set does.
                     let v = check(
                         c.get(format!("{base}/stores/{store}/trash"))
                             .send()
@@ -455,7 +455,7 @@ fn main() -> Result<()> {
                     eprintln!(
                         "This removes {} deleted media from disk for good ({}), every file of each one.\n\
                          There is no undo.\n\
-                         Type the store id ({store}) to confirm, or anything else to stop:",
+                         Type the store's name ({store}) to confirm, or anything else to stop:",
                         items.len(),
                         megabytes(bytes)
                     );
@@ -503,16 +503,16 @@ fn main() -> Result<()> {
                     // `create <id> "<description>"` names the set (goodlux,
                     // 2026-11-13: the id IS the readable name, for both
                     // kinds); `create "<description>"` alone takes a random
-                    // id. A store goes first: `create <user-id> <id> "<d>"`.
+                    // id. A store goes first: `create <user> <id> "<d>"`.
                     let (user, id, description) = match args {
                         [d] => (None, None, d.clone()),
                         [id, d] => (None, Some(id.clone()), d.clone()),
                         [user, id, d] => (Some(user.clone()), Some(id.clone()), d.clone()),
                         _ => usage(),
                     };
-                    // Before 2026-11-13 the two-word form was `<user-id>
-                    // "<description>"`. A store id in the id's place would
-                    // now make a set called `700c5b` in the default store;
+                    // Before 2026-11-13 the two-word form was `<user>
+                    // "<description>"`. A store's name in the id's place would
+                    // now make a set called `s3lk13` in the default store;
                     // say so instead.
                     if let (None, Some(id)) = (&user, &id) {
                         let stores = check(c.get(format!("{base}/stores")).send().map_err(not_running)?)?;

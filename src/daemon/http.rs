@@ -2,9 +2,9 @@
 //!
 //! Every media call is a GRAPH call: nothing here reads the filesystem
 //! except through the store, and `GET /media/{id}` serves bytes at the path
-//! the graph declares. A store is named by its id (six characters: the start
-//! of the soul's genesis SHA, or
-//! a bare store's `storage_id`); no name = the configured default; an unknown
+//! the graph declares. A store is named by its soul's user name (`s3lk13`; a
+//! bare store by its own `storage_id`), never by a hash or a cut of one
+//! (goodlux, 2026-11-20); no name = the configured default; an unknown
 //! name = 404, never a fallback.
 //!
 //! Ids on the wire are the angle-bracket form `<pan/Image/k7m2p9x4>`. Paths
@@ -33,7 +33,10 @@ type Shared = Arc<Daemon>;
 
 #[derive(Serialize, ToSchema)]
 pub struct StoreInfo {
+    /// The store's name, the one every `/stores/{id}/…` route takes: its
+    /// soul's user name (`s3lk13`), or a bare store's own name.
     pub id: String,
+    /// The folder on this machine the store lives in.
     pub root: String,
     pub is_default: bool,
     pub indexes: HashMap<String, IndexInfo>,
@@ -398,7 +401,7 @@ impl IntoResponse for ApiError {
 
 fn map_err(e: anyhow::Error) -> ApiError {
     let msg = format!("{e:#}");
-    if msg.contains("not found") || msg.contains("unknown store") {
+    if msg.contains("not found") || msg.contains("there is no store named") {
         ApiError(StatusCode::NOT_FOUND, msg)
     } else if msg.contains("already exists") {
         // A set id the caller named is taken: the caller picks another.
@@ -633,10 +636,9 @@ async fn deliver(
     ingest(&d, None, &headers, body).await
 }
 
-/// Store a media file in one named store (six characters of a soul's genesis
-/// SHA, or a bare
-/// store id). Same body as `POST /media`.
-#[utoipa::path(post, path = "/stores/{id}/media", tag = "media", params(("id" = String, Path, description = "store id")),
+/// Store a media file in one named store (its soul's user name, or a bare
+/// store's own name). Same body as `POST /media`.
+#[utoipa::path(post, path = "/stores/{id}/media", tag = "media", params(("id" = String, Path, description = "the store's name: its soul's user name, as GET /stores lists it")),
     request_body(content = Vec<u8>, content_type = "image/png", description = "The media file, raw bytes: an image, or an MP4/MOV with Content-Type video/mp4 or video/quicktime. Content-Type names the media type."),
     responses((status = 201, body = Delivered), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn deliver_to(
@@ -1327,7 +1329,7 @@ async fn query(State(d): State<Shared>, Json(body): Json<QueryBody>) -> Result<R
 }
 
 #[utoipa::path(get, path = "/stores/{id}/images", tag = "query",
-    params(("id" = String, Path, description = "store id"),
+    params(("id" = String, Path, description = "the store's name: its soul's user name, as GET /stores lists it"),
            ("since" = Option<String>, Query, description = "RFC3339 with a zone; the X-Pan-Snapshot / snapshot of the previous call. Absent: every image carrying pan:updatedDate.")),
     responses((status = 200, body = ChangesResponse, description = "Images whose file was written at or after since, oldest first, with current rating and flags. Cleared marks are rows with the defaults. gzip and zstd when Accept-Encoding asks."), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn store_images_changed(
@@ -1370,7 +1372,7 @@ async fn store_images_changed(
 /// POST `application/x-www-form-urlencoded` (`query=`). Results as
 /// `application/sparql-results+json` (SELECT/ASK) or N-Triples.
 #[utoipa::path(post, path = "/stores/{id}/sparql", tag = "query",
-    params(("id" = String, Path, description = "store id: six characters, the start of a soul's genesis SHA or of a bare store id")),
+    params(("id" = String, Path, description = "the store's name: its soul's user name, as GET /stores lists it")),
     request_body(content = String, content_type = "application/sparql-query"),
     responses((status = 200, description = "W3C sparql-results+json or N-Triples"), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn store_sparql_post(
@@ -1442,8 +1444,8 @@ fn urlencoding_decode(s: &str) -> Option<String> {
 
 async fn run_sparql(d: &Daemon, id: &str, sparql: &str) -> Result<Response, ApiError> {
     let store = d
-        .store(id)
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown store: {id}")))?;
+        .store_for(Some(id))
+        .map_err(|e| ApiError(StatusCode::NOT_FOUND, format!("{e:#}")))?;
     // The query runs on a blocking thread and this handler waits for it.
     // When the caller goes away the server drops this handler, the guard
     // drops with it, and the query stops at its next step (goodlux,

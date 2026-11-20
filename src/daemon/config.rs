@@ -130,7 +130,7 @@ struct ConfigYml {
     stores: Vec<PathBuf>,
     default: Option<PathBuf>,
     /// Where big media lives when not on the system drive: every store's
-    /// media root becomes `<media_volume>/<store id>/media`. Absent = each
+    /// media root becomes `<media_volume>/<store folder>/media`. Absent = each
     /// store's own `_ignore/media` pocket.
     media_volume: Option<PathBuf>,
     port: Option<u16>,
@@ -315,13 +315,10 @@ pub fn check_model_name(name: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// The folder name on the media volume for one store id — the id itself.
-/// The id is six characters everywhere (goodlux, 2026-09-18; see
-/// `registry::STORE_ID_LEN`), so the folder a person reads in `ls` and the id
-/// in the routes and in `<pan/Store/…>` are the same six characters. This
-/// function used to cut a long id down to six for the folder alone, which is
-/// how a forty-character identifier lived in the graph while the disk looked
-/// right.
+/// The folder name on the media volume for one store: `StoreEntry::folder`,
+/// six characters, as it has been on disk since 2026-09-18. It is the one
+/// place those characters are still used; nothing outside pand is handed
+/// them (goodlux, 2026-11-20).
 pub fn media_folder_name(store_id: &str) -> String {
     store_id.to_string()
 }

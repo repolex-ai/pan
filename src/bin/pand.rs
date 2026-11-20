@@ -5,10 +5,15 @@
 //!   pand start    the same as restart, kept because fingers remember it
 //!   pand stop     kill EVERY pand on this machine and exit
 //!   pand status   say whether one is running, and what it has been doing
-//!   pand move-addresses <store-id>
+//!   pand check-config [file]
+//!                 read a config file and say whether pand would accept it
+//!   pand move-addresses <user>
 //!                 with no pand running: rewrite one store's addresses to
 //!                 begin with the squad and user its soul's .lex/repo.yml
 //!                 names. The store as it was is kept beside the new one.
+//!   pand help     every command, what it needs and when to use it
+//!
+//! The full text a person reads is `HELP` below; keep the two in step.
 //!
 //! There is no launchd job any more (Rob removed it, 2026-09-04): a terminal
 //! starts pand and owns it. `stop` still boots out the old label in case a
@@ -53,16 +58,94 @@ fn main() -> Result<()> {
         ["check-config"] => check_config(None),
         ["check-config", file] => check_config(Some(file)),
         ["move-addresses", store] => move_addresses(store),
+        ["help"] | ["--help"] | ["-h"] => {
+            println!("{}", help());
+            Ok(())
+        }
         _ => {
-            eprintln!(
-                "usage: pand | pand restart | pand stop | pand status | pand check-config [file] | pand move-addresses <store-id>\n  (no flags; configure in {})",
-                pan::daemon::config::config_dir()
-                    .join("config.yml")
-                    .display()
-            );
+            eprintln!("pand does not know that command.\n\n{}", help());
             std::process::exit(2);
         }
     }
+}
+
+/// What `pand help` prints: every command, what it needs, what it does and
+/// when to reach for it.
+fn help() -> String {
+    format!(
+        "pand {version}: the Pan daemon. It serves every Pan store on this machine over HTTP\n\
+         and runs the model stages (captions, embeddings, faces and the rest) on new images.\n\
+         \n\
+         There are no flags. Everything pand can be told is in its config file:\n  \
+           {config}\n\
+         That file lists the stores, the default store, the port and the model endpoints.\n\
+         With no config file pand serves one store at ~/.pan and runs no model stages.\n\
+         \n\
+         A store is named by its soul's user name (s3lk13, w4r3z), the `username:` line in\n\
+         the soul's .lex/repo.yml. That name is what every URL and every command takes.\n\
+         `pan stores` lists the names while pand is running.\n\
+         \n\
+         COMMANDS\n\
+         \n  \
+           pand\n      \
+               Start pand in this terminal and keep it running here until ctrl-c.\n      \
+               Takes nothing. If a pand is already running it starts nothing, says\n      \
+               which process that is, and exits.\n      \
+               Use it to start pand when none is running.\n\
+         \n  \
+           pand restart\n      \
+               Stop every pand on this machine, then start this build in this terminal.\n      \
+               Takes nothing. Each running pand is asked to stop and given five seconds\n      \
+               to finish what it is writing before it is killed.\n      \
+               Use it after installing a new build, or after changing the config file.\n\
+         \n  \
+           pand start\n      \
+               Exactly the same as `pand restart`.\n\
+         \n  \
+           pand stop\n      \
+               Stop every pand on this machine and start nothing. Takes nothing.\n      \
+               Use it before `pand move-addresses`, or to take every store offline.\n\
+         \n  \
+           pand status\n      \
+               Say whether a pand is running, its version, how long it has been up, and\n      \
+               for each store how many images it holds and how far each model stage has\n      \
+               got. Takes nothing and changes nothing.\n      \
+               Use it to see whether pand is up and whether it is still working through\n      \
+               new images.\n\
+         \n  \
+           pand check-config [file]\n      \
+               Read a config file and say whether pand would accept it: how many stores,\n      \
+               which port, which model stages are on. A mistake is reported with the\n      \
+               line it is on. Changes nothing, and works whether or not pand is running.\n      \
+               [file] is the path of a config file to check; without it, the config\n      \
+               file named above is checked.\n      \
+               Use it after editing the config and before `pand restart`.\n\
+         \n  \
+           pand move-addresses <user>\n      \
+               Rewrite every address in one store so it begins with the squad and user\n      \
+               that the soul's .lex/repo.yml names, for example\n      \
+               https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/k7m2p9x4.\n      \
+               <user> is the store's name: its soul's user name, such as s3lk13.\n      \
+               pand must be stopped first; this command refuses to run beside one.\n      \
+               It builds a new graph store beside the old one, checks that the two hold\n      \
+               the same number of statements, rewrites the store's record files, and\n      \
+               only then puts the new graph store in place. No image or video file is\n      \
+               touched. The old graph store is kept in the store's folder as\n      \
+               .pan/_ignore/oxigraph.before-address-move until a person deletes it.\n      \
+               A store whose addresses are already right is left alone, and the command\n      \
+               says so. If it is interrupted, pand will not open that store until the\n      \
+               same command is run again, which finishes the job.\n      \
+               Use it once per store, when pand's start-up log says that a store's\n      \
+               addresses do not begin where its .lex/repo.yml says they should.\n\
+         \n  \
+           pand help\n      \
+               Print this. `pand --help` and `pand -h` do the same.\n\
+         \n\
+         The command for working with what is inside a store (putting images in, queries,\n\
+         sets, the trash) is `pan`, which talks to a running pand. Run `pan` alone for its help.",
+        version = env!("CARGO_PKG_VERSION"),
+        config = pan::daemon::config::config_dir().join("config.yml").display()
+    )
 }
 
 /// Every pand process on this machine except this one.
@@ -208,19 +291,14 @@ fn status() -> Result<()> {
             );
             if let Some(rows) = h["counts"].as_array() {
                 println!(
-                    "  {:<8} {:>7} {:>7} {:>8} {:>7} {:>6} {:>7}",
+                    "  {:<12} {:>7} {:>7} {:>8} {:>7} {:>6} {:>7}",
                     "store", "images", "thumbs", "captions", "embeds", "poses", "regions"
                 );
                 for r in rows {
                     let g = |k: &str| r[k].as_u64().unwrap_or(0);
                     println!(
-                        "  {:<8} {:>7} {:>7} {:>8} {:>7} {:>6} {:>7}",
-                        r["store"]
-                            .as_str()
-                            .unwrap_or("?")
-                            .chars()
-                            .take(6)
-                            .collect::<String>(),
+                        "  {:<12} {:>7} {:>7} {:>8} {:>7} {:>6} {:>7}",
+                        r["store"].as_str().unwrap_or("?"),
                         g("images"),
                         g("thumbnails"),
                         g("captions"),
@@ -387,9 +465,9 @@ fn move_addresses(store_id: &str) -> Result<()> {
     let entries = pan::daemon::registry::resolve_all(&cfg.stores)?;
     let Some(entry) = entries.iter().find(|e| e.id == store_id) else {
         let known: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
-        anyhow::bail!("no store with the id {store_id}; the stores in the config are: {}", known.join(", "));
+        anyhow::bail!("there is no store named {store_id}. A store is named by its soul's user name; the stores in the config are: {}", known.join(", "));
     };
-    let layout = pan::layout::PanLayout::resolve(&entry.root, cfg.media_root_for(&entry.id).as_deref());
+    let layout = pan::layout::PanLayout::resolve(&entry.root, cfg.media_root_for(&entry.folder).as_deref());
     let declared = pan::address::declared_at(&entry.root)?.addresses;
     let Some(stored) = pan::migrate::stored_root(&layout)? else {
         println!("{store_id}: nothing is stored yet; it will open under {}", declared.root());
