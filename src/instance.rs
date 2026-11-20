@@ -103,7 +103,7 @@ impl Pan {
     /// `pan:Instance` is removed first, so a root moved or a port moved
     /// leaves no second node behind. The creation date survives a rewrite of
     /// the same id, since the record is the same record.
-    pub fn declare_instance(&self, facts: &InstanceFacts) -> Result<()> {
+    pub fn declare_instance(&self, facts: &InstanceFacts, store: &str) -> Result<()> {
         let node = instance_iri(&self.addr, &facts.id())?;
         let existing: Vec<NamedNode> = match self.query("SELECT ?s WHERE { ?s a pan:Instance }")? {
             QueryResults::Solutions(sols) => sols
@@ -138,9 +138,8 @@ impl Pan {
 
         let fs_root = facts.root.to_string_lossy().to_string();
         let endpoint = format!(
-            "{}/stores/{}/sparql",
-            facts.base_url.trim_end_matches('/'),
-            self.store_id
+            "{}/pan/{store}/sparql",
+            facts.base_url.trim_end_matches('/')
         );
         let mut t = self
             .store

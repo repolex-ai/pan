@@ -1,22 +1,23 @@
 //! pan — the command line. A thin client of pand; it never touches a store's
 //! files or graph itself. Every answer it prints came from the graph.
 //!
-//!   pan put   [<user>] <file> [key=value …] → <pan/Image/id> or <pan/Video/id>; the fields set on it at once
+//!   pan put   [<org/store>] <file> [key=value …] → <pan/Image/id> or <pan/Video/id>; the fields set on it at once
 //!   pan info  <pan/Image/id>         → the facts the graph holds about it
 //!   pan state <pan/Image/id>         → what has been done to it (per stage)
-//!   pan query [<user>] "<sparql>" → W3C results JSON
+//!   pan query [<org/store>] "<sparql>" → W3C results JSON
 //!   pan stores                       → the stores this machine's pand manages
 //!   pan set   <pan/Image/id> key=value … → write any fact pan.ttl declares on an image (rating=4 isPicked=true)
 //!   pan unset <pan/Image/id> key …       → remove them
 //!   pan redo  <pan/Image/id> embed
-//!   pan imageset create [<user>] [<id>] "<description>" → <pan/ImageSet/id>; <id> is the name
-//!   pan imageset list   [<user>]                 → every set in the store
+//!   pan imageset create [<org/store>] [<id>] "<description>" → <pan/ImageSet/id>; <id> is the name
+//!   pan imageset list   [<org/store>]                 → every set in the store
 //!   pan imageset show   <pan/ImageSet/id>           → its facts and its media
 //!   pan imageset add    <pan/ImageSet/id> <pan/Image/id>
 //!   pan imageset remove <pan/ImageSet/id> <pan/Image/id>
 //!
-//! `<user>` names a store by its soul's user name (`s3lk13`), as `pan stores`
-//! lists it; absent = pand's configured default. No flags.
+//! `<org/store>` names a store the way `pan stores` lists it: a soul's is
+//! squad/username (`7r1pl3f0rc3/s3lk13`), a machine with no squad has
+//! `default/default`; absent = pand's configured default. No flags.
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::Path;
@@ -25,10 +26,10 @@ fn usage() -> ! {
     eprintln!(
         "pan {} — talks to pand\n\n\
          USAGE:\n  \
-           pan put   [<user>] <file> [key=value …]\n      \
+           pan put   [<org/store>] <file> [key=value …]\n      \
                Put an image or a video in the Pan. The file is sent as it is;\n      \
-               <user> is the store's name, its soul's user name (s3lk13), as\n      \
-               `pan stores` lists it;\n      \
+               <org/store> names the store the way `pan stores` lists it, for a\n      \
+               soul squad/username (7r1pl3f0rc3/s3lk13);\n      \
                without it the file lands in pand's default store. Each key=value\n      \
                sets one field on the new media once it is in, the same as\n      \
                `pan set`: the keys are the properties pan.ttl declares on an\n      \
@@ -42,7 +43,7 @@ fn usage() -> ! {
                works wherever <pan/Image/id> does).\n  \
            pan state <pan/Image/id>\n      \
                Which stages have run for it and which are still queued.\n  \
-           pan query [<user>] \"<sparql>\"\n      \
+           pan query [<org/store>] \"<sparql>\"\n      \
                Run a SPARQL query against one store's graph; the default store\n      \
                when no store is named.\n  \
            pan stores\n      \
@@ -62,19 +63,19 @@ fn usage() -> ! {
                Delete images or videos. Each one leaves the Pan at once and is\n      \
                kept in its store's trash for 30 days, where `pan trash restore`\n      \
                can bring it back. After that it is removed from disk for good.\n  \
-           pan trash list [<user>]\n      \
+           pan trash list [<org/store>]\n      \
                What is in the trash, and when each item will be removed for\n      \
                good; every store when none is named.\n  \
            pan trash restore <pan/Image/id> [<pan/Video/id> …]\n      \
                Bring deleted media back: its file, its captions and other\n      \
                records, its place in search. A set it was in that has since\n      \
                been deleted is named, not remade.\n  \
-           pan trash empty <user>\n      \
+           pan trash empty <org/store>\n      \
                Remove everything in one store's trash from disk now. No undo.\n  \
            pan redo  <pan/Image/id> embed\n      \
                Run one stage again: caption, embed, segment, pose, depth or face.\n      \
                Images only; videos do not go through the stages.\n  \
-           pan imageset create [<user>] [<id>] \"<description>\"\n      \
+           pan imageset create [<org/store>] [<id>] \"<description>\"\n      \
                Start a set of images. <id> is the set's name and its address,\n      \
                <pan/ImageSet/<id>>: letters, digits, - and _, not already a\n      \
                media id or a set. Without one the set gets a random id. The\n      \
@@ -84,7 +85,7 @@ fn usage() -> ! {
                is one line of any text; title= with nothing after it removes it.\n      \
                The date is RFC3339 with a zone (2026-11-04T18:30:00-08:00); the\n      \
                images in the set are not touched.\n  \
-           pan imageset list   [<user>]\n      \
+           pan imageset list   [<org/store>]\n      \
                The sets in one store; the default store when none is named.\n  \
            pan imageset show   <pan/ImageSet/id>\n      \
                The images in a set.\n  \
@@ -108,8 +109,15 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+/// `org/store`, the way a store is named on this command line, from one row
+/// of `GET /pan/stores`.
+fn store_id_of(row: &serde_json::Value) -> Option<String> {
+    let part = |k: &str| row.get(k).and_then(|x| x.as_str());
+    Some(format!("{}/{}", part("org")?, part("store")?))
+}
+
 fn base() -> Result<String> {
-    Ok(pan::daemon::config::DaemonConfig::load()?.base_url())
+    Ok(format!("{}/pan", pan::daemon::config::DaemonConfig::load()?.base_url()))
 }
 
 fn client() -> reqwest::blocking::Client {
@@ -263,7 +271,7 @@ fn main() -> Result<()> {
             // The file IS the request: raw bytes, media type in the header.
             // Whatever XMP it carries is its metadata; nothing else is sent.
             let url = match &user {
-                Some(u) => format!("{base}/stores/{u}/media"),
+                Some(u) => format!("{base}/{u}/media"),
                 None => format!("{base}/media"),
             };
             let v = check(
@@ -407,13 +415,13 @@ fn main() -> Result<()> {
                             .as_array()
                             .into_iter()
                             .flatten()
-                            .filter_map(|s| s.get("id").and_then(|x| x.as_str()).map(String::from))
+                            .filter_map(store_id_of)
                             .collect(),
                     };
                     let (mut n, mut bytes) = (0usize, 0u64);
                     for store in ids {
                         let v = check(
-                            c.get(format!("{base}/stores/{store}/trash"))
+                            c.get(format!("{base}/{store}/trash"))
                                 .send()
                                 .map_err(not_running)?,
                         )?;
@@ -442,7 +450,7 @@ fn main() -> Result<()> {
                     // Irreversible, so it says what it is about to do and
                     // asks for the store's name back, as deleting a set does.
                     let v = check(
-                        c.get(format!("{base}/stores/{store}/trash"))
+                        c.get(format!("{base}/{store}/trash"))
                             .send()
                             .map_err(not_running)?,
                     )?;
@@ -465,7 +473,7 @@ fn main() -> Result<()> {
                         bail!("not confirmed. Nothing was removed.");
                     }
                     let gone = check(
-                        c.delete(format!("{base}/stores/{store}/trash"))
+                        c.delete(format!("{base}/{store}/trash"))
                             .send()
                             .map_err(not_running)?,
                     )?;
@@ -503,16 +511,16 @@ fn main() -> Result<()> {
                     // `create <id> "<description>"` names the set (goodlux,
                     // 2026-11-13: the id IS the readable name, for both
                     // kinds); `create "<description>"` alone takes a random
-                    // id. A store goes first: `create <user> <id> "<d>"`.
+                    // id. A store goes first: `create <org/store> <id> "<d>"`.
                     let (user, id, description) = match args {
                         [d] => (None, None, d.clone()),
                         [id, d] => (None, Some(id.clone()), d.clone()),
                         [user, id, d] => (Some(user.clone()), Some(id.clone()), d.clone()),
                         _ => usage(),
                     };
-                    // Before 2026-11-13 the two-word form was `<user>
+                    // Before 2026-11-13 the two-word form was `<org/store>
                     // "<description>"`. A store's name in the id's place would
-                    // now make a set called `s3lk13` in the default store;
+                    // now make a set called `7r1pl3f0rc3/s3lk13`, which no set can be;
                     // say so instead.
                     if let (None, Some(id)) = (&user, &id) {
                         let stores = check(c.get(format!("{base}/stores")).send().map_err(not_running)?)?;
@@ -520,7 +528,7 @@ fn main() -> Result<()> {
                             .as_array()
                             .into_iter()
                             .flatten()
-                            .any(|s| s.get("id").and_then(|i| i.as_str()) == Some(id.as_str()));
+                            .any(|s| store_id_of(s).as_deref() == Some(id.as_str()));
                         if is_store {
                             bail!(
                                 "{id} is a store, not a set id. To make a set in that store, name the set too:\n  \
@@ -530,7 +538,7 @@ fn main() -> Result<()> {
                         }
                     }
                     let url = match &user {
-                        Some(u) => format!("{base}/stores/{u}/{plural}"),
+                        Some(u) => format!("{base}/{u}/{plural}"),
                         None => format!("{base}/{plural}"),
                     };
                     let mut body = serde_json::json!({ "description": description });
@@ -549,7 +557,7 @@ fn main() -> Result<()> {
                 ("list", args) => {
                     let url = match args {
                         [] => format!("{base}/{plural}"),
-                        [user] => format!("{base}/stores/{user}/{plural}"),
+                        [user] => format!("{base}/{user}/{plural}"),
                         _ => usage(),
                     };
                     let v = check(c.get(url).send().map_err(not_running)?)?;
@@ -658,7 +666,7 @@ fn main() -> Result<()> {
             for s in v.as_array().into_iter().flatten() {
                 println!(
                     "{}{}  {}",
-                    s.get("id").and_then(|x| x.as_str()).unwrap_or("?"),
+                    store_id_of(s).unwrap_or_else(|| "?".to_string()),
                     if s.get("is_default")
                         .and_then(|x| x.as_bool())
                         .unwrap_or(false)

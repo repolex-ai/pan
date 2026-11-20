@@ -56,7 +56,7 @@ fn a_store_carries_exactly_one_instance_with_the_declared_fields_spelled_pan() {
         "a bare open writes no Instance"
     );
 
-    store.declare_instance(&facts(ROOT, 7401)).unwrap();
+    store.declare_instance(&facts(ROOT, 7401), "default/test").unwrap();
     let iri = format!("https://repolex.ai/pan/Instance/{ROOT_ID}");
     assert_eq!(instances(&store), vec![format!("<{iri}>")]);
 
@@ -87,10 +87,7 @@ fn a_store_carries_exactly_one_instance_with_the_declared_fields_spelled_pan() {
     );
     assert_eq!(
         get("primaryGraph"),
-        vec![format!(
-            "\"http://127.0.0.1:7401/stores/{}/sparql\"",
-            store.store_id
-        )]
+        vec!["\"http://127.0.0.1:7401/pan/default/test/sparql\"".to_string()]
     );
     assert!(get("localGraph").is_empty(), "pand keeps no cache graph");
     for (p, _) in &f {
@@ -108,8 +105,8 @@ fn two_stores_of_one_daemon_carry_the_same_instance_id() {
     let sa = Pan::open(a.path()).unwrap();
     let sb = Pan::open(b.path()).unwrap();
     let f = facts(ROOT, 7401);
-    sa.declare_instance(&f).unwrap();
-    sb.declare_instance(&f).unwrap();
+    sa.declare_instance(&f, "default/test").unwrap();
+    sb.declare_instance(&f, "default/test").unwrap();
     assert_eq!(instances(&sa), instances(&sb));
     assert_eq!(
         instances(&sa),
@@ -123,7 +120,7 @@ fn a_second_open_leaves_exactly_one_instance_and_keeps_its_creation_date() {
     let iri = format!("https://repolex.ai/pan/Instance/{ROOT_ID}");
     let created = {
         let store = Pan::open(dir.path()).unwrap();
-        store.declare_instance(&facts(ROOT, 7401)).unwrap();
+        store.declare_instance(&facts(ROOT, 7401), "default/test").unwrap();
         fields(&store, &iri)
             .into_iter()
             .find(|(p, _)| p.ends_with("/createdDate>"))
@@ -132,7 +129,7 @@ fn a_second_open_leaves_exactly_one_instance_and_keeps_its_creation_date() {
     };
     let store = Pan::open(dir.path()).unwrap();
     // Same root, the port moved: the record is rewritten, not doubled.
-    store.declare_instance(&facts(ROOT, 7402)).unwrap();
+    store.declare_instance(&facts(ROOT, 7402), "default/test").unwrap();
     assert_eq!(instances(&store).len(), 1);
     let f = fields(&store, &iri);
     assert!(f
@@ -145,7 +142,7 @@ fn a_second_open_leaves_exactly_one_instance_and_keeps_its_creation_date() {
     // a space and a non-ASCII byte is carried whole.
     let moved = Path::new("/Volumes/my disk/pän");
     store
-        .declare_instance(&facts(moved.to_str().unwrap(), 7402))
+        .declare_instance(&facts(moved.to_str().unwrap(), 7402), "default/test")
         .unwrap();
     assert_eq!(
         instances(&store),

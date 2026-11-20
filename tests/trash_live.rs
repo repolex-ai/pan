@@ -132,12 +132,12 @@ fn delete_plan_delete_restore_and_empty_through_a_running_pand() {
     };
     let _pand = Live::start(&home);
     let a = home.pan(&["put", &img("one.png", 1)]).unwrap();
-    let b = home.pan(&["put", "bbbbbb", &img("two.png", 2)]).unwrap();
+    let b = home.pan(&["put", "default/bbbbbb", &img("two.png", 2)]).unwrap();
 
     // The plan names it and changes nothing.
     let plan = home.pan(&["delete-plan", &a, &b]).unwrap();
-    assert!(plan.contains(&format!("would delete  {a}  store aaaaaa")), "{plan}");
-    assert!(plan.contains(&format!("would delete  {b}  store bbbbbb")), "{plan}");
+    assert!(plan.contains(&format!("would delete  {a}  store default/aaaaaa")), "{plan}");
+    assert!(plan.contains(&format!("would delete  {b}  store default/bbbbbb")), "{plan}");
     assert!(home.pan(&["info", &a]).is_ok());
     assert!(home.pan(&["trash", "list"]).unwrap().is_empty());
 
@@ -150,25 +150,25 @@ fn delete_plan_delete_restore_and_empty_through_a_running_pand() {
     assert!(err.contains("404") && err.contains("were not touched"), "{err}");
     let all = home.pan(&["trash", "list"]).unwrap();
     assert!(all.contains(&a) && all.contains(&b) && all.contains("removed for good after"), "{all}");
-    let only_b = home.pan(&["trash", "list", "bbbbbb"]).unwrap();
+    let only_b = home.pan(&["trash", "list", "default/bbbbbb"]).unwrap();
     assert!(only_b.contains(&b) && !only_b.contains(&a), "{only_b}");
 
     // Restored by id alone: pand finds which store's trash holds it.
     let back = home.pan(&["trash", "restore", &a]).unwrap();
     let back: serde_json::Value = serde_json::from_str(&back).unwrap();
     assert_eq!(back["id"], a.as_str());
-    assert_eq!(back["store"], "aaaaaa");
+    assert_eq!(back["store"], "default/aaaaaa");
     assert!(home.pan(&["info", &a]).is_ok());
     let err = home.pan(&["trash", "restore", &a]).unwrap_err();
     assert!(err.contains("404") && err.contains("not found in any store's trash"), "{err}");
 
     // Emptying is the real delete, and it wants the store id typed back;
     // with nothing typed it removes nothing.
-    let err = home.pan(&["trash", "empty", "bbbbbb"]).unwrap_err();
+    let err = home.pan(&["trash", "empty", "default/bbbbbb"]).unwrap_err();
     assert!(err.contains("Nothing was removed"), "{err}");
-    assert!(home.pan(&["trash", "list", "bbbbbb"]).unwrap().contains(&b));
+    assert!(home.pan(&["trash", "list", "default/bbbbbb"]).unwrap().contains(&b));
     let resp = reqwest::blocking::Client::new()
-        .delete(format!("http://127.0.0.1:{}/stores/bbbbbb/trash", home.port))
+        .delete(format!("http://127.0.0.1:{}/pan/default/bbbbbb/trash", home.port))
         .send()
         .unwrap();
     assert_eq!(resp.status().as_u16(), 200);

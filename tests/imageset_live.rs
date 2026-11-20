@@ -159,7 +159,7 @@ fn imagesets_work_through_a_running_pand_and_survive_a_restart() {
         // Store: two in the default store, one in the other.
         a1 = home.pan(&["put", &f1]).unwrap();
         a2 = home.pan(&["put", &f2]).unwrap();
-        b1 = home.pan(&["put", "bbbbbb", &f3]).unwrap();
+        b1 = home.pan(&["put", "default/bbbbbb", &f3]).unwrap();
         assert!(a1.starts_with("<pan/Image/"), "{a1}");
 
         // Create: one set per store. The command prints the set's id.
@@ -169,19 +169,19 @@ fn imagesets_work_through_a_running_pand_and_survive_a_restart() {
             .pan(&["imageset", "create", "lora candidates"])
             .unwrap();
         set_b = home
-            .pan(&["imageset", "create", "bbbbbb", "second-store", "second store"])
+            .pan(&["imageset", "create", "default/bbbbbb", "second-store", "second store"])
             .unwrap();
         assert!(set_a.starts_with("<pan/ImageSet/"), "{set_a}");
         assert_eq!(set_b, "<pan/ImageSet/second-store>");
         // The old two-word form, `<user-id> "<description>"`, is refused by
         // name rather than making a set called bbbbbb in the default store.
         let err = home
-            .pan(&["imageset", "create", "bbbbbb", "second store"])
+            .pan(&["imageset", "create", "default/bbbbbb", "second store"])
             .unwrap_err();
-        assert!(err.contains("bbbbbb is a store") && err.contains("Nothing was created"), "{err}");
+        assert!(err.contains("default/bbbbbb is a store") && err.contains("Nothing was created"), "{err}");
         // A taken id is a conflict; a bad one is refused before anything is written.
         let err = home
-            .pan(&["imageset", "create", "bbbbbb", "second-store", "again"])
+            .pan(&["imageset", "create", "default/bbbbbb", "second-store", "again"])
             .unwrap_err();
         assert!(err.contains("409") && err.contains("already exists"), "{err}");
         let err = home
@@ -245,7 +245,7 @@ fn imagesets_work_through_a_running_pand_and_survive_a_restart() {
 
         // List: each store lists its own set and not the other's.
         let list_a = home.pan(&["imageset", "list"]).unwrap();
-        let list_b = home.pan(&["imageset", "list", "bbbbbb"]).unwrap();
+        let list_b = home.pan(&["imageset", "list", "default/bbbbbb"]).unwrap();
         assert!(list_a.contains("lora candidates") && !list_a.contains("second store"));
         assert!(list_b.contains("second store") && !list_b.contains("lora candidates"));
 

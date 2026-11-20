@@ -2,10 +2,15 @@
 //!
 //! Every media call is a GRAPH call: nothing here reads the filesystem
 //! except through the store, and `GET /media/{id}` serves bytes at the path
-//! the graph declares. A store is named by its soul's user name (`s3lk13`; a
-//! bare store by its own `storage_id`), never by a hash or a cut of one
-//! (goodlux, 2026-11-20); no name = the configured default; an unknown
-//! name = 404, never a fallback.
+//! the graph declares.
+//!
+//! THE URL SHAPE (goodlux, 2026-11-20): `/pan/{org}/{store}/…`. `pan` is the
+//! program, the org is the squad (`default` on a machine with none), the
+//! store is a soul's user name or a shared store's own name:
+//! `/pan/7r1pl3f0rc3/s3lk13/sparql`. Calls that name no store are under
+//! `/pan/` too: `/pan/health`, `/pan/media/{id}`. Never a hash or a cut of
+//! one. Where a body or a query string names a store it is `org/store`; no
+//! name = the configured default; an unknown name = 404, never a fallback.
 //!
 //! Ids on the wire are the angle-bracket form `<pan/Image/k7m2p9x4>`. Paths
 //! accept that form (URL-encoded), the full IRI, or the bare id.
@@ -29,13 +34,30 @@ use crate::{bare_id, MediaState, PAN_NS};
 
 type Shared = Arc<Daemon>;
 
+/// The store a `/pan/{org}/{store}/…` route names, as the id `org/store`.
+struct StoreKey(String);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for StoreKey {
+    type Rejection = axum::extract::rejection::PathRejection;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let AxPath(p) = AxPath::<HashMap<String, String>>::from_request_parts(parts, state).await?;
+        let part = |k: &str| p.get(k).cloned().unwrap_or_default();
+        Ok(StoreKey(format!("{}/{}", part("org"), part("store"))))
+    }
+}
+
 // ── DTOs ────────────────────────────────────────────────────────────────────
 
 #[derive(Serialize, ToSchema)]
 pub struct StoreInfo {
-    /// The store's name, the one every `/stores/{id}/…` route takes: its
-    /// soul's user name (`s3lk13`), or a bare store's own name.
-    pub id: String,
+    /// The squad, or `default`: the `{org}` of `/pan/{org}/{store}/…`.
+    pub org: String,
+    /// A soul's user name, or a shared store's own name: the `{store}`.
+    pub store: String,
     /// The folder on this machine the store lives in.
     pub root: String,
     pub is_default: bool,
@@ -449,7 +471,7 @@ fn media_iri_bracket(pan: &crate::Pan, iri: &str) -> String {
 
 // ── Handlers ────────────────────────────────────────────────────────────────
 
-#[utoipa::path(get, path = "/health", tag = "meta", responses((status = 200, body = HealthResponse)))]
+#[utoipa::path(get, path = "/pan/health", tag = "meta", responses((status = 200, body = HealthResponse)))]
 async fn health(State(d): State<Shared>) -> Json<HealthResponse> {
     let counts: Vec<StoreCountsOut> = {
         let stores = d.stores.clone();
@@ -577,7 +599,7 @@ async fn identify(
     }
 }
 
-#[utoipa::path(get, path = "/whoami", tag = "meta", responses((status = 200, body = WhoAmI), (status = 401, body = ErrorBody)))]
+#[utoipa::path(get, path = "/pan/whoami", tag = "meta", responses((status = 200, body = WhoAmI), (status = 401, body = ErrorBody)))]
 async fn whoami(
     State(d): State<Shared>,
     axum::Extension(seen): axum::Extension<super::identity::Seen>,
@@ -589,13 +611,14 @@ async fn whoami(
     })
 }
 
-#[utoipa::path(get, path = "/stores", tag = "meta", responses((status = 200, body = Vec<StoreInfo>)))]
+#[utoipa::path(get, path = "/pan/stores", tag = "meta", responses((status = 200, body = Vec<StoreInfo>)))]
 async fn stores(State(d): State<Shared>) -> Json<Vec<StoreInfo>> {
     Json(
         d.stores
             .iter()
             .map(|s| StoreInfo {
-                id: s.entry.id.clone(),
+                org: s.entry.org.clone(),
+                store: s.entry.name.clone(),
                 root: s.entry.root.display().to_string(),
                 is_default: s.entry.id == d.default_id,
                 indexes: s
@@ -625,7 +648,7 @@ async fn stores(State(d): State<Shared>) -> Json<Vec<StoreInfo>> {
 /// (PNG, JPEG, WebP, GIF, TIFF) becomes a pan:Image; an MP4 or MOV
 /// (`video/mp4`, `video/quicktime`) a pan:Video, stored as delivered with
 /// its XMP as the file's last box (pan.ttl 0.4.22).
-#[utoipa::path(post, path = "/media", tag = "media",
+#[utoipa::path(post, path = "/pan/media", tag = "media",
     request_body(content = Vec<u8>, content_type = "image/png", description = "The media file, raw bytes: an image, or an MP4/MOV with Content-Type video/mp4 or video/quicktime. Content-Type names the media type."),
     responses((status = 201, body = Delivered), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn deliver(
@@ -636,14 +659,13 @@ async fn deliver(
     ingest(&d, None, &headers, body).await
 }
 
-/// Store a media file in one named store (its soul's user name, or a bare
-/// store's own name). Same body as `POST /media`.
-#[utoipa::path(post, path = "/stores/{id}/media", tag = "media", params(("id" = String, Path, description = "the store's name: its soul's user name, as GET /stores lists it")),
+/// Store a media file in one named store. Same body as `POST /media`.
+#[utoipa::path(post, path = "/pan/{org}/{store}/media", tag = "media", params(("org" = String, Path, description = "the store's org: the squad, or default"), ("store" = String, Path, description = "the store's name: a soul's user name, or a shared store's own name; GET /pan/stores lists both")),
     request_body(content = Vec<u8>, content_type = "image/png", description = "The media file, raw bytes: an image, or an MP4/MOV with Content-Type video/mp4 or video/quicktime. Content-Type names the media type."),
     responses((status = 201, body = Delivered), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn deliver_to(
     State(d): State<Shared>,
-    AxPath(store_id): AxPath<String>,
+    StoreKey(store_id): StoreKey,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Delivered>), ApiError> {
@@ -721,7 +743,7 @@ async fn ingest(
     ))
 }
 
-#[utoipa::path(post, path = "/media/{id}/set", tag = "media", params(("id" = String, Path)),
+#[utoipa::path(post, path = "/pan/media/{id}/set", tag = "media", params(("id" = String, Path)),
     request_body(content = HashMap<String, serde_json::Value>, description = "One JSON object keyed by property local name: any datatype property pan.ttl declares on an image (rating, isPicked, isRejected, the caption fields, the ingest fields); the value is checked against the declared type and replaces the old one. relatedToId is the one link: its value (a string or a list of strings) is <pan/ImageSet/id>, <pan/Image/id> or <pan/Video/id> in the same store, and it is ADDED to the links already there (a set link follows the ImageSet rules: the set exists, the media is an image). A reference outside Pan, such as <copia/Moment/id>, is refused here; it is written with POST /media/{id}/xmp."),
     responses((status = 200, body = FactsResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn set_fields(
@@ -741,7 +763,7 @@ async fn set_fields(
     facts_response(&store, &id).map(Json)
 }
 
-#[utoipa::path(post, path = "/media/{id}/unset", tag = "media", params(("id" = String, Path)),
+#[utoipa::path(post, path = "/pan/media/{id}/unset", tag = "media", params(("id" = String, Path)),
     request_body(content = Vec<String>, description = "The property local names to remove. A link comes off one at a time, named: relatedToId=<pan/ImageSet/id>; bare relatedToId is refused."),
     responses((status = 200, body = FactsResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn unset_fields(
@@ -763,7 +785,7 @@ async fn unset_fields(
 /// `<rdf:Description>` elements, exactly what the producer would have
 /// written into the file before delivery. They are appended to the file's
 /// XMP as written and loaded into the graph with an arriving file's rules.
-#[utoipa::path(post, path = "/media/{id}/xmp", tag = "media", params(("id" = String, Path)),
+#[utoipa::path(post, path = "/pan/media/{id}/xmp", tag = "media", params(("id" = String, Path)),
     request_body(content = String, content_type = "application/rdf+xml", description = "One or more rdf:Description elements (or a whole rdf:RDF), the producer's own namespaces declared on them; rdf:about=\"\" is this image. The only pan: fields a producer may write are pan:relatedToId, pan:mediaCreatedDate and pan:renderRequestDate."),
     responses((status = 200, body = XmpAdded), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn add_xmp(
@@ -813,7 +835,7 @@ async fn add_xmp(
     }))
 }
 
-#[utoipa::path(post, path = "/media/{id}/redo", tag = "media", params(("id" = String, Path)),
+#[utoipa::path(post, path = "/pan/media/{id}/redo", tag = "media", params(("id" = String, Path)),
     request_body(content = RedoBody, description = "Forget one stage's result for this image so the stage runs it again"),
     responses((status = 200, body = RedoResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn redo(
@@ -870,7 +892,7 @@ fn locate(d: &Daemon, given: &str) -> Result<(Arc<super::StoreHandle>, String), 
     Ok((store, id))
 }
 
-#[utoipa::path(get, path = "/media/{id}", tag = "media",
+#[utoipa::path(get, path = "/pan/media/{id}", tag = "media",
     params(("id" = String, Path, description = "<pan/Image/x>, <pan/Video/x>, full IRI, or bare id"),
            ("Range" = Option<String>, Header, description = "bytes=start-end: one part of the file, answered 206 with Content-Range; how a browser plays a video")),
     responses((status = 200, description = "The media bytes, Accept-Ranges: bytes"), (status = 206, description = "The requested part"),
@@ -971,7 +993,7 @@ fn byte_range(header: &str, len: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
-#[utoipa::path(get, path = "/media/{id}/thumbnail", tag = "media", params(("id" = String, Path)),
+#[utoipa::path(get, path = "/pan/media/{id}/thumbnail", tag = "media", params(("id" = String, Path)),
     responses((status = 200, description = "JPEG thumbnail"), (status = 404, body = ErrorBody)))]
 async fn get_thumbnail(
     State(d): State<Shared>,
@@ -999,7 +1021,7 @@ async fn get_thumbnail(
     Ok(([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response())
 }
 
-#[utoipa::path(get, path = "/media/{id}/embedding", tag = "media",
+#[utoipa::path(get, path = "/pan/media/{id}/embedding", tag = "media",
     params(("id" = String, Path, description = "<pan/Image/x>, full IRI, or bare id"),
            ("index" = Option<String>, Query, description = "Index (embedding model) name; default the configured embed model")),
     responses((status = 200, description = "The stored vector, the .npy file pand wrote: float32, shape (dim,)"),
@@ -1112,7 +1134,7 @@ pub struct RestoredOut {
     pub missing_sets: Vec<String>,
 }
 
-#[utoipa::path(delete, path = "/media/{id}", tag = "media", params(("id" = String, Path)),
+#[utoipa::path(delete, path = "/pan/media/{id}", tag = "media", params(("id" = String, Path)),
     responses((status = 200, body = TrashedOut, description = "Deleted: gone from the graph, the search indexes and every route, and moved to the store's trash, where it stays for trash_keep_days (30) and can be restored. After that, or when the trash is emptied, every file is removed for good."), (status = 404, body = ErrorBody)))]
 async fn delete_media(
     State(d): State<Shared>,
@@ -1133,7 +1155,7 @@ async fn delete_media(
     Ok(Json(trashed_out(&d, &store.entry.id, trashed)))
 }
 
-#[utoipa::path(get, path = "/media/{id}/delete-plan", tag = "media", params(("id" = String, Path)),
+#[utoipa::path(get, path = "/pan/media/{id}/delete-plan", tag = "media", params(("id" = String, Path)),
     responses((status = 200, body = TrashedOut, description = "What DELETE /media/{id} would move to the trash. Nothing is changed."), (status = 404, body = ErrorBody)))]
 async fn delete_plan(
     State(d): State<Shared>,
@@ -1148,22 +1170,22 @@ async fn delete_plan(
     Ok(Json(trashed_out(&d, &store.entry.id, plan)))
 }
 
-#[utoipa::path(get, path = "/stores/{id}/trash", tag = "media", params(("id" = String, Path, description = "Store id")),
+#[utoipa::path(get, path = "/pan/{org}/{store}/trash", tag = "media", params(("org" = String, Path, description = "the store's org: the squad, or default"), ("store" = String, Path, description = "the store's name: a soul's user name, or a shared store's own name; GET /pan/stores lists both")),
     responses((status = 200, body = Vec<TrashedOut>, description = "What is in this store's trash, oldest first."), (status = 404, body = ErrorBody)))]
 async fn store_trash(
     State(d): State<Shared>,
-    AxPath(store_id): AxPath<String>,
+    StoreKey(store_id): StoreKey,
 ) -> Result<Json<Vec<TrashedOut>>, ApiError> {
     let store = d.store_for(Some(&store_id)).map_err(map_err)?;
     let list = store.pan.trash_list().map_err(map_err)?;
     Ok(Json(list.into_iter().map(|t| trashed_out(&d, &store.entry.id, t)).collect()))
 }
 
-#[utoipa::path(delete, path = "/stores/{id}/trash", tag = "media", params(("id" = String, Path, description = "Store id")),
+#[utoipa::path(delete, path = "/pan/{org}/{store}/trash", tag = "media", params(("org" = String, Path, description = "the store's org: the squad, or default"), ("store" = String, Path, description = "the store's name: a soul's user name, or a shared store's own name; GET /pan/stores lists both")),
     responses((status = 200, body = Vec<TrashedOut>, description = "Emptied: everything listed is removed from disk for good. There is no undo."), (status = 404, body = ErrorBody)))]
 async fn empty_store_trash(
     State(d): State<Shared>,
-    AxPath(store_id): AxPath<String>,
+    StoreKey(store_id): StoreKey,
 ) -> Result<Json<Vec<TrashedOut>>, ApiError> {
     let store = d.store_for(Some(&store_id)).map_err(map_err)?;
     let s2 = store.clone();
@@ -1174,7 +1196,7 @@ async fn empty_store_trash(
     Ok(Json(gone.into_iter().map(|t| trashed_out(&d, &store.entry.id, t)).collect()))
 }
 
-#[utoipa::path(post, path = "/trash/{id}/restore", tag = "media", params(("id" = String, Path, description = "<pan/Image/x>, <pan/Video/x> or the bare id of something in a store's trash")),
+#[utoipa::path(post, path = "/pan/trash/{id}/restore", tag = "media", params(("id" = String, Path, description = "<pan/Image/x>, <pan/Video/x> or the bare id of something in a store's trash")),
     responses((status = 200, body = RestoredOut, description = "Restored: its files, its statements and its search entries are back as they were. Links to sets that no longer exist are listed, not repaired."), (status = 404, body = ErrorBody), (status = 400, body = ErrorBody)))]
 async fn restore_trashed(
     State(d): State<Shared>,
@@ -1211,7 +1233,7 @@ async fn restore_trashed(
     }))
 }
 
-#[utoipa::path(get, path = "/media/{id}/facts", tag = "media", params(("id" = String, Path)),
+#[utoipa::path(get, path = "/pan/media/{id}/facts", tag = "media", params(("id" = String, Path)),
     responses((status = 200, body = FactsResponse), (status = 404, body = ErrorBody)))]
 async fn get_facts(
     State(d): State<Shared>,
@@ -1232,7 +1254,7 @@ async fn get_facts(
     }))
 }
 
-#[utoipa::path(get, path = "/media/{id}/state", tag = "media", params(("id" = String, Path)),
+#[utoipa::path(get, path = "/pan/media/{id}/state", tag = "media", params(("id" = String, Path)),
     responses((status = 200, body = StateResponse), (status = 404, body = ErrorBody)))]
 async fn get_state(
     State(d): State<Shared>,
@@ -1320,7 +1342,7 @@ async fn get_state(
     }))
 }
 
-#[utoipa::path(post, path = "/query", tag = "query", request_body = QueryBody,
+#[utoipa::path(post, path = "/pan/query", tag = "query", request_body = QueryBody,
     responses((status = 200, description = "W3C sparql-results+json (SELECT/ASK) or N-Triples (CONSTRUCT/DESCRIBE)"), (status = 400, body = ErrorBody)))]
 async fn query(State(d): State<Shared>, Json(body): Json<QueryBody>) -> Result<Response, ApiError> {
     let store = d.store_for(body.store.as_deref()).map_err(map_err)?;
@@ -1328,13 +1350,13 @@ async fn query(State(d): State<Shared>, Json(body): Json<QueryBody>) -> Result<R
     serialize_results(results)
 }
 
-#[utoipa::path(get, path = "/stores/{id}/images", tag = "query",
-    params(("id" = String, Path, description = "the store's name: its soul's user name, as GET /stores lists it"),
+#[utoipa::path(get, path = "/pan/{org}/{store}/images", tag = "query",
+    params(("org" = String, Path, description = "the store's org: the squad, or default"), ("store" = String, Path, description = "the store's name: a soul's user name, or a shared store's own name; GET /pan/stores lists both"),
            ("since" = Option<String>, Query, description = "RFC3339 with a zone; the X-Pan-Snapshot / snapshot of the previous call. Absent: every image carrying pan:updatedDate.")),
     responses((status = 200, body = ChangesResponse, description = "Images whose file was written at or after since, oldest first, with current rating and flags. Cleared marks are rows with the defaults. gzip and zstd when Accept-Encoding asks."), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn store_images_changed(
     State(d): State<Shared>,
-    AxPath(store_id): AxPath<String>,
+    StoreKey(store_id): StoreKey,
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     let store = d.store_for(Some(&store_id)).map_err(map_err)?;
@@ -1371,13 +1393,13 @@ async fn store_images_changed(
 /// GET `?query=` · POST `application/sparql-query` (raw) ·
 /// POST `application/x-www-form-urlencoded` (`query=`). Results as
 /// `application/sparql-results+json` (SELECT/ASK) or N-Triples.
-#[utoipa::path(post, path = "/stores/{id}/sparql", tag = "query",
-    params(("id" = String, Path, description = "the store's name: its soul's user name, as GET /stores lists it")),
+#[utoipa::path(post, path = "/pan/{org}/{store}/sparql", tag = "query",
+    params(("org" = String, Path, description = "the store's org: the squad, or default"), ("store" = String, Path, description = "the store's name: a soul's user name, or a shared store's own name; GET /pan/stores lists both")),
     request_body(content = String, content_type = "application/sparql-query"),
     responses((status = 200, description = "W3C sparql-results+json or N-Triples"), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn store_sparql_post(
     State(d): State<Shared>,
-    AxPath(id): AxPath<String>,
+    StoreKey(id): StoreKey,
     headers: axum::http::HeaderMap,
     body: String,
 ) -> Result<Response, ApiError> {
@@ -1398,12 +1420,12 @@ async fn store_sparql_post(
     run_sparql(&d, &id, &sparql).await
 }
 
-#[utoipa::path(get, path = "/stores/{id}/sparql", tag = "query",
-    params(("id" = String, Path), ("query" = String, Query, description = "the SPARQL query")),
+#[utoipa::path(get, path = "/pan/{org}/{store}/sparql", tag = "query",
+    params(("org" = String, Path, description = "the store's org: the squad, or default"), ("store" = String, Path, description = "the store's name: a soul's user name, or a shared store's own name; GET /pan/stores lists both"), ("query" = String, Query, description = "the SPARQL query")),
     responses((status = 200, description = "W3C sparql-results+json or N-Triples"), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn store_sparql_get(
     State(d): State<Shared>,
-    AxPath(id): AxPath<String>,
+    StoreKey(id): StoreKey,
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     let sparql = q
@@ -1584,7 +1606,7 @@ async fn embed_text(d: &Daemon, store: &super::StoreHandle, text: &str) -> Resul
     }
 }
 
-#[utoipa::path(post, path = "/search", tag = "query", request_body = SearchBody,
+#[utoipa::path(post, path = "/pan/search", tag = "query", request_body = SearchBody,
     responses((status = 200, body = SearchResponse), (status = 400, body = ErrorBody),
               (status = 404, body = ErrorBody), (status = 503, body = ErrorBody)))]
 async fn search(
@@ -1669,7 +1691,7 @@ fn default_face_index(d: &Daemon) -> Option<String> {
     d.cfg.models.get(stages::STAGE_FACE).map(|m| m.label())
 }
 
-#[utoipa::path(get, path = "/faces/{id}/similar", tag = "query",
+#[utoipa::path(get, path = "/pan/faces/{id}/similar", tag = "query",
     params(("id" = String, Path, description = "a Face record: <pan/Face/x> or bare id"),
            ("k" = Option<usize>, Query, description = "how many hits; default 10"),
            ("store" = Option<String>, Query, description = "the store holding the face; default: whichever store has it"),
@@ -1781,23 +1803,23 @@ fn imageset_out(
     }
 }
 
-#[utoipa::path(get, path = "/imagesets", tag = "imageset",
+#[utoipa::path(get, path = "/pan/imagesets", tag = "imageset",
     responses((status = 200, body = Vec<ImageSetResponse>)))]
 async fn imagesets(State(d): State<Shared>) -> Result<Json<Vec<ImageSetResponse>>, ApiError> {
     imagesets_in(&d, None).await
 }
 
-#[utoipa::path(get, path = "/stores/{id}/imagesets", tag = "imageset", params(("id" = String, Path, description = "Store id")),
+#[utoipa::path(get, path = "/pan/{org}/{store}/imagesets", tag = "imageset", params(("org" = String, Path, description = "the store's org: the squad, or default"), ("store" = String, Path, description = "the store's name: a soul's user name, or a shared store's own name; GET /pan/stores lists both")),
     responses((status = 200, body = Vec<ImageSetResponse>), (status = 404, body = ErrorBody)))]
 async fn store_imagesets(
     State(d): State<Shared>,
-    AxPath(store_id): AxPath<String>,
+    StoreKey(store_id): StoreKey,
 ) -> Result<Json<Vec<ImageSetResponse>>, ApiError> {
     imagesets_in(&d, Some(&store_id)).await
 }
 
-#[utoipa::path(get, path = "/stores/{id}/embeddings", tag = "query",
-    params(("id" = String, Path, description = "Store id"),
+#[utoipa::path(get, path = "/pan/{org}/{store}/embeddings", tag = "query",
+    params(("org" = String, Path, description = "the store's org: the squad, or default"), ("store" = String, Path, description = "the store's name: a soul's user name, or a shared store's own name; GET /pan/stores lists both"),
            ("index" = Option<String>, Query, description = "Index (embedding model) name; default the configured embed model"),
            ("since" = Option<String>, Query, description = "RFC3339 with a zone: only images whose embedding record was produced at or after this instant"),
            ("format" = Option<String>, Query, description = "ndjson (default), f32 or f16: the two binary forms are a stream of records [u8 id length][bare id, UTF-8][dim little-endian floats]")),
@@ -1805,7 +1827,7 @@ async fn store_imagesets(
               (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn store_embeddings(
     State(d): State<Shared>,
-    AxPath(store_id): AxPath<String>,
+    StoreKey(store_id): StoreKey,
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     let store = d.store_for(Some(&store_id)).map_err(map_err)?;
@@ -1971,7 +1993,7 @@ async fn mediasets_in(
     ))
 }
 
-#[utoipa::path(post, path = "/imagesets", tag = "imageset",
+#[utoipa::path(post, path = "/pan/imagesets", tag = "imageset",
     request_body(content = ImageSetCreateBody, description = "The set's description; nothing else is on a set"),
     responses((status = 201, body = ImageSetResponse), (status = 400, body = ErrorBody)))]
 async fn create_imageset(
@@ -1981,12 +2003,12 @@ async fn create_imageset(
     create_imageset_in(&d, None, body).await
 }
 
-#[utoipa::path(post, path = "/stores/{id}/imagesets", tag = "imageset", params(("id" = String, Path, description = "Store id")),
+#[utoipa::path(post, path = "/pan/{org}/{store}/imagesets", tag = "imageset", params(("org" = String, Path, description = "the store's org: the squad, or default"), ("store" = String, Path, description = "the store's name: a soul's user name, or a shared store's own name; GET /pan/stores lists both")),
     request_body(content = ImageSetCreateBody),
     responses((status = 201, body = ImageSetResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn create_store_imageset(
     State(d): State<Shared>,
-    AxPath(store_id): AxPath<String>,
+    StoreKey(store_id): StoreKey,
     Json(body): Json<ImageSetCreateBody>,
 ) -> Result<(StatusCode, Json<ImageSetResponse>), ApiError> {
     create_imageset_in(&d, Some(&store_id), body).await
@@ -2036,12 +2058,12 @@ async fn create_mediaset_in(
     ))
 }
 
-#[utoipa::path(post, path = "/stores/{id}/rename-namespace", tag = "media", params(("id" = String, Path, description = "Store id")),
+#[utoipa::path(post, path = "/pan/{org}/{store}/rename-namespace", tag = "media", params(("org" = String, Path, description = "the store's org: the squad, or default"), ("store" = String, Path, description = "the store's name: a soul's user name, or a shared store's own name; GET /pan/stores lists both")),
     request_body(content = RenameNamespaceBody, description = "Move every fact under one namespace IRI to another, in the graph and in each image's XMP"),
     responses((status = 200, body = RenameNamespaceResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn rename_namespace(
     State(d): State<Shared>,
-    AxPath(store_id): AxPath<String>,
+    StoreKey(store_id): StoreKey,
     Json(body): Json<RenameNamespaceBody>,
 ) -> Result<Json<RenameNamespaceResponse>, ApiError> {
     let store = d.store_for(Some(&store_id)).map_err(map_err)?;
@@ -2060,7 +2082,7 @@ async fn rename_namespace(
     }))
 }
 
-#[utoipa::path(post, path = "/stores/{id}/retype-dates", tag = "media", params(("id" = String, Path, description = "Store id")),
+#[utoipa::path(post, path = "/pan/{org}/{store}/retype-dates", tag = "media", params(("org" = String, Path, description = "the store's org: the squad, or default"), ("store" = String, Path, description = "the store's name: a soul's user name, or a shared store's own name; GET /pan/stores lists both")),
     responses((status = 200, description = "Every date this store held as text is now xsd:dateTime, per property", body = RetypeDatesResponse), (status = 404, body = ErrorBody)))]
 /// A date is an `xsd:dateTime` in the graph (goodlux, 2026-11-15). Before
 /// that day a date read from a file's XMP was kept as text while the same
@@ -2069,7 +2091,7 @@ async fn rename_namespace(
 /// is rewritten, and a second call changes nothing.
 async fn retype_dates(
     State(d): State<Shared>,
-    AxPath(store_id): AxPath<String>,
+    StoreKey(store_id): StoreKey,
 ) -> Result<Json<RetypeDatesResponse>, ApiError> {
     let store = d.store_for(Some(&store_id)).map_err(map_err)?;
     let s2 = store.clone();
@@ -2092,8 +2114,8 @@ async fn retype_dates(
     }))
 }
 
-#[utoipa::path(post, path = "/stores/{id}/indexes/{name}/rebuild", tag = "query",
-    params(("id" = String, Path, description = "Store id"), ("name" = String, Path, description = "Index name = the model label, e.g. buffalo-l or qwen3-vl-embedding-2b")),
+#[utoipa::path(post, path = "/pan/{org}/{store}/indexes/{name}/rebuild", tag = "query",
+    params(("org" = String, Path, description = "the store's org: the squad, or default"), ("store" = String, Path, description = "the store's name: a soul's user name, or a shared store's own name; GET /pan/stores lists both"), ("name" = String, Path, description = "Index name = the model label, e.g. buffalo-l or qwen3-vl-embedding-2b")),
     responses((status = 200, description = "The index was built again from the graph and the .npy files on disk and replaced the one in use", body = IndexRebuildResponse),
         (status = 400, description = "No such index name in the graph, or a vector file that cannot be read", body = ErrorBody),
         (status = 404, body = ErrorBody)))]
@@ -2102,8 +2124,10 @@ async fn retype_dates(
 /// Nothing is written to any index while it runs.
 async fn rebuild_index(
     State(d): State<Shared>,
-    AxPath((store_id, name)): AxPath<(String, String)>,
+    StoreKey(store_id): StoreKey,
+    AxPath(parts): AxPath<HashMap<String, String>>,
 ) -> Result<Json<IndexRebuildResponse>, ApiError> {
+    let name = parts.get("name").cloned().unwrap_or_default();
     let store = d.store_for(Some(&store_id)).map_err(map_err)?;
     let s2 = store.clone();
     let n2 = name.clone();
@@ -2164,7 +2188,7 @@ fn mediaset_response(
     Ok(imageset_out(store, p, Some(media)))
 }
 
-#[utoipa::path(get, path = "/imagesets/{id}", tag = "imageset", params(("id" = String, Path, description = "<pan/ImageSet/x>, full IRI, or bare id")),
+#[utoipa::path(get, path = "/pan/imagesets/{id}", tag = "imageset", params(("id" = String, Path, description = "<pan/ImageSet/x>, full IRI, or bare id")),
     responses((status = 200, body = ImageSetResponse), (status = 404, body = ErrorBody)))]
 async fn get_imageset(
     State(d): State<Shared>,
@@ -2174,7 +2198,7 @@ async fn get_imageset(
     imageset_response(&store, &id).map(Json)
 }
 
-#[utoipa::path(delete, path = "/imagesets/{id}", tag = "imageset", params(("id" = String, Path, description = "<pan/ImageSet/x>, full IRI, or bare id")),
+#[utoipa::path(delete, path = "/pan/imagesets/{id}", tag = "imageset", params(("id" = String, Path, description = "<pan/ImageSet/x>, full IRI, or bare id")),
     responses((status = 200, body = ImageSetDeleted, description = "The set is gone: every member's pan:relatedToId to it removed from the graph and from the member's file, the set's node and file deleted. There is no undo."), (status = 404, body = ErrorBody)))]
 async fn delete_imageset(
     State(d): State<Shared>,
@@ -2202,7 +2226,7 @@ async fn delete_mediaset(
     }))
 }
 
-#[utoipa::path(post, path = "/imagesets/{id}/add", tag = "imageset", params(("id" = String, Path)),
+#[utoipa::path(post, path = "/pan/imagesets/{id}/add", tag = "imageset", params(("id" = String, Path)),
     request_body(content = ImageSetMemberBody, description = "The media to put in the set"),
     responses((status = 200, body = ImageSetResponse), (status = 404, body = ErrorBody)))]
 async fn imageset_add(
@@ -2213,7 +2237,7 @@ async fn imageset_add(
     imageset_member(&d, &given, &body.media, true).await
 }
 
-#[utoipa::path(post, path = "/imagesets/{id}/remove", tag = "imageset", params(("id" = String, Path)),
+#[utoipa::path(post, path = "/pan/imagesets/{id}/remove", tag = "imageset", params(("id" = String, Path)),
     request_body(content = ImageSetMemberBody, description = "The media to take out of the set"),
     responses((status = 200, body = ImageSetResponse), (status = 404, body = ErrorBody)))]
 async fn imageset_remove(
@@ -2267,22 +2291,22 @@ async fn mediaset_member(
 
 // ── VideoSets (pan.ttl 0.4.26, goodlux 2026-11-12): the same doors, for clips ──
 
-#[utoipa::path(get, path = "/videosets", tag = "imageset",
+#[utoipa::path(get, path = "/pan/videosets", tag = "imageset",
     responses((status = 200, body = Vec<ImageSetResponse>)))]
 async fn videosets(State(d): State<Shared>) -> Result<Json<Vec<ImageSetResponse>>, ApiError> {
     mediasets_in(&d, &crate::imageset::VIDEOSET, None).await
 }
 
-#[utoipa::path(get, path = "/stores/{id}/videosets", tag = "imageset", params(("id" = String, Path, description = "Store id")),
+#[utoipa::path(get, path = "/pan/{org}/{store}/videosets", tag = "imageset", params(("org" = String, Path, description = "the store's org: the squad, or default"), ("store" = String, Path, description = "the store's name: a soul's user name, or a shared store's own name; GET /pan/stores lists both")),
     responses((status = 200, body = Vec<ImageSetResponse>), (status = 404, body = ErrorBody)))]
 async fn store_videosets(
     State(d): State<Shared>,
-    AxPath(store_id): AxPath<String>,
+    StoreKey(store_id): StoreKey,
 ) -> Result<Json<Vec<ImageSetResponse>>, ApiError> {
     mediasets_in(&d, &crate::imageset::VIDEOSET, Some(&store_id)).await
 }
 
-#[utoipa::path(post, path = "/videosets", tag = "imageset",
+#[utoipa::path(post, path = "/pan/videosets", tag = "imageset",
     request_body(content = ImageSetCreateBody, description = "The set's description; nothing else is on a set"),
     responses((status = 201, body = ImageSetResponse), (status = 400, body = ErrorBody)))]
 async fn create_videoset(
@@ -2292,18 +2316,18 @@ async fn create_videoset(
     create_mediaset_in(&d, &crate::imageset::VIDEOSET, None, body).await
 }
 
-#[utoipa::path(post, path = "/stores/{id}/videosets", tag = "imageset", params(("id" = String, Path, description = "Store id")),
+#[utoipa::path(post, path = "/pan/{org}/{store}/videosets", tag = "imageset", params(("org" = String, Path, description = "the store's org: the squad, or default"), ("store" = String, Path, description = "the store's name: a soul's user name, or a shared store's own name; GET /pan/stores lists both")),
     request_body(content = ImageSetCreateBody),
     responses((status = 201, body = ImageSetResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn create_store_videoset(
     State(d): State<Shared>,
-    AxPath(store_id): AxPath<String>,
+    StoreKey(store_id): StoreKey,
     Json(body): Json<ImageSetCreateBody>,
 ) -> Result<(StatusCode, Json<ImageSetResponse>), ApiError> {
     create_mediaset_in(&d, &crate::imageset::VIDEOSET, Some(&store_id), body).await
 }
 
-#[utoipa::path(get, path = "/videosets/{id}", tag = "imageset", params(("id" = String, Path, description = "<pan/VideoSet/x>, full IRI, or bare id")),
+#[utoipa::path(get, path = "/pan/videosets/{id}", tag = "imageset", params(("id" = String, Path, description = "<pan/VideoSet/x>, full IRI, or bare id")),
     responses((status = 200, body = ImageSetResponse), (status = 404, body = ErrorBody)))]
 async fn get_videoset(
     State(d): State<Shared>,
@@ -2313,7 +2337,7 @@ async fn get_videoset(
     mediaset_response(&store, &crate::imageset::VIDEOSET, &id).map(Json)
 }
 
-#[utoipa::path(delete, path = "/videosets/{id}", tag = "imageset", params(("id" = String, Path, description = "<pan/VideoSet/x>, full IRI, or bare id")),
+#[utoipa::path(delete, path = "/pan/videosets/{id}", tag = "imageset", params(("id" = String, Path, description = "<pan/VideoSet/x>, full IRI, or bare id")),
     responses((status = 200, body = ImageSetDeleted, description = "The set is gone: every member's pan:relatedToId to it removed from the graph and from the member's file, the set's node and file deleted. There is no undo."), (status = 404, body = ErrorBody)))]
 async fn delete_videoset(
     State(d): State<Shared>,
@@ -2322,7 +2346,7 @@ async fn delete_videoset(
     delete_mediaset(&d, &crate::imageset::VIDEOSET, &given).await
 }
 
-#[utoipa::path(post, path = "/imagesets/{id}/set", tag = "imageset", params(("id" = String, Path, description = "<pan/ImageSet/x>, full IRI, or bare id")),
+#[utoipa::path(post, path = "/pan/imagesets/{id}/set", tag = "imageset", params(("id" = String, Path, description = "<pan/ImageSet/x>, full IRI, or bare id")),
     request_body(content = ImageSetSetBody, description = "createdDate, description, or both"),
     responses((status = 200, body = ImageSetResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn imageset_set(
@@ -2333,7 +2357,7 @@ async fn imageset_set(
     set_mediaset(&d, &crate::imageset::IMAGESET, &given, body).await
 }
 
-#[utoipa::path(post, path = "/videosets/{id}/set", tag = "imageset", params(("id" = String, Path, description = "<pan/VideoSet/x>, full IRI, or bare id")),
+#[utoipa::path(post, path = "/pan/videosets/{id}/set", tag = "imageset", params(("id" = String, Path, description = "<pan/VideoSet/x>, full IRI, or bare id")),
     request_body(content = ImageSetSetBody, description = "createdDate, description, or both"),
     responses((status = 200, body = ImageSetResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
 async fn videoset_set(
@@ -2368,7 +2392,7 @@ async fn set_mediaset(
     mediaset_response(&store, kind, &id).map(Json)
 }
 
-#[utoipa::path(post, path = "/videosets/{id}/add", tag = "imageset", params(("id" = String, Path)),
+#[utoipa::path(post, path = "/pan/videosets/{id}/add", tag = "imageset", params(("id" = String, Path)),
     request_body(content = ImageSetMemberBody, description = "The video to put in the set; an image is refused"),
     responses((status = 200, body = ImageSetResponse), (status = 404, body = ErrorBody)))]
 async fn videoset_add(
@@ -2379,7 +2403,7 @@ async fn videoset_add(
     mediaset_member(&d, &crate::imageset::VIDEOSET, &given, &body.media, true).await
 }
 
-#[utoipa::path(post, path = "/videosets/{id}/remove", tag = "imageset", params(("id" = String, Path)),
+#[utoipa::path(post, path = "/pan/videosets/{id}/remove", tag = "imageset", params(("id" = String, Path)),
     request_body(content = ImageSetMemberBody, description = "The video to take out of the set"),
     responses((status = 200, body = ImageSetResponse), (status = 404, body = ErrorBody)))]
 async fn videoset_remove(
@@ -2410,7 +2434,7 @@ async fn videoset_remove(
 pub struct ApiDoc;
 
 pub fn router(d: Shared) -> Router {
-    Router::new()
+    let pan = Router::new()
         .route("/health", get(health))
         .route("/whoami", get(whoami))
         .route("/stores", get(stores))
@@ -2420,7 +2444,7 @@ pub fn router(d: Shared) -> Router {
         .route("/media/{id}/embedding", get(get_embedding))
         .route("/media/{id}/delete-plan", get(delete_plan))
         .route("/trash/{id}/restore", post(restore_trashed))
-        .route("/stores/{id}/trash", get(store_trash).delete(empty_store_trash))
+        .route("/{org}/{store}/trash", get(store_trash).delete(empty_store_trash))
         .route("/media/{id}/facts", get(get_facts))
         .route("/media/{id}/state", get(get_state))
         .route("/media/{id}/set", post(set_fields))
@@ -2441,32 +2465,38 @@ pub fn router(d: Shared) -> Router {
         .route("/videosets/{id}/set", post(videoset_set))
         .route("/videosets/{id}/remove", post(videoset_remove))
         .route(
-            "/stores/{id}/imagesets",
+            "/{org}/{store}/imagesets",
             get(store_imagesets).post(create_store_imageset),
         )
         .route(
-            "/stores/{id}/videosets",
+            "/{org}/{store}/videosets",
             get(store_videosets).post(create_store_videoset),
         )
         .route(
-            "/stores/{id}/embeddings",
+            "/{org}/{store}/embeddings",
             // gzip/zstd when the client asks; the text form shrinks ~3.5x,
             // the binary forms barely (floats do not compress).
             get(store_embeddings).layer(tower_http::compression::CompressionLayer::new()),
         )
         .route(
-            "/stores/{id}/images",
+            "/{org}/{store}/images",
             get(store_images_changed).layer(tower_http::compression::CompressionLayer::new()),
         )
-        .route("/stores/{id}/media", post(deliver_to))
-        .route("/stores/{id}/rename-namespace", post(rename_namespace))
-        .route("/stores/{id}/retype-dates", post(retype_dates))
-        .route("/stores/{id}/indexes/{name}/rebuild", post(rebuild_index))
+        .route("/{org}/{store}/media", post(deliver_to))
+        .route("/{org}/{store}/rename-namespace", post(rename_namespace))
+        .route("/{org}/{store}/retype-dates", post(retype_dates))
+        .route("/{org}/{store}/indexes/{name}/rebuild", post(rebuild_index))
         .route(
-            "/stores/{id}/sparql",
+            "/{org}/{store}/sparql",
             get(store_sparql_get).post(store_sparql_post),
         )
-        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
+        ;
+    // Everything pand answers is under /pan (goodlux, 2026-11-20): the first
+    // word of a URL says which program it is for, so Syrinx can pass
+    // /pan/... straight through and a caller uses one shape for both.
+    Router::new()
+        .nest("/pan", pan)
+        .merge(SwaggerUi::new("/pan/swagger-ui").url("/pan/api-docs/openapi.json", ApiDoc::openapi()))
         .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(d.clone(), identify))
         .layer(tower_http::trace::TraceLayer::new_for_http())
@@ -2482,7 +2512,7 @@ pub async fn serve(d: Shared) -> anyhow::Result<()> {
     let addr = format!("{}:{}", d.cfg.bind, d.cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(
-        "pand serving on http://{addr} (swagger at /swagger-ui); {} store(s), default {}",
+        "pand serving on http://{addr}/pan (swagger at /pan/swagger-ui); {} store(s), default {}",
         d.stores.len(),
         d.default_id
     );

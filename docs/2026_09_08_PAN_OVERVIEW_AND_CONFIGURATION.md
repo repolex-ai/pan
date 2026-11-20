@@ -87,7 +87,7 @@ yet makes the set, with that id, as the image lands.
 
 A producer can also add statements to an image that is already stored, the
 same RDF/XML it would have written into the file before delivery:
-`POST /media/{id}/xmp` with the `rdf:Description` elements as the body,
+`POST /pan/media/{id}/xmp` with the `rdf:Description` elements as the body,
 `Content-Type: application/rdf+xml`. They are read with the rules above,
 appended to the file's XMP as written beside the Descriptions already there,
 and loaded into the graph. Nothing a producer wrote earlier is edited. A
@@ -151,7 +151,7 @@ are idle.
 
 ```yaml
 stores:                                  # every store this daemon serves, in priority order
-  - /Users/me/repos/squad/agent-a        # a soul repo: store at <repo>/.pan, named by the username: in its .lex/repo.yml
+  - /Users/me/repos/squad/agent-a        # a soul repo: store at <repo>/.pan, squad/username from its .lex/repo.yml
   - ~/.pan                               # a bare store: id from its own pan.yml
 default: ~/.pan                          # where `pan put <file>` lands when no store is named
 media_volume: /Volumes/p02/_pan          # media root = <volume>/<6-char id>/pan; omit to keep media in the store
@@ -189,7 +189,7 @@ current local day. The line holds what happened, never what was sent or
 said: no image bytes, no answer text.
 
 ```json
-{"time":"2026-09-16T10:42:07.318-07:00","store":"s3lk13","id":"ygjjmvkw","stage":"caption","model":"qwen/qwen3.8-27b","url":"http://127.0.0.1:1215/percept/vlm","request_bytes":812344,"status":200,"latency_ms":9412,"response_bytes":3120,"outcome":"recorded","error":null}
+{"time":"2026-09-16T10:42:07.318-07:00","store":"7r1pl3f0rc3/s3lk13","id":"ygjjmvkw","stage":"caption","model":"qwen/qwen3.8-27b","url":"http://127.0.0.1:1215/percept/vlm","request_bytes":812344,"status":200,"latency_ms":9412,"response_bytes":3120,"outcome":"recorded","error":null}
 ```
 
 - `status` is the HTTP status, or null when no answer came back at all.
@@ -212,9 +212,15 @@ a stage. The daemon's own log, `~/.pan/logs/pand.log`, is unchanged.
 
 ### The store file, `<store>/pan.yml`
 
-Today it holds one line, the store's id. **Planned** shape:
+Today it holds two lines, the store's org and its name; pand addresses the
+store as `/pan/{org}/{store}/…`. Each is `default` when not written, so a Pan
+set up on its own serves `default/default`. A store a squad shares names the
+squad: `org: 7r1pl3f0rc3` and `storage_id: salon`. (A soul's own store needs
+no `pan.yml`: its org and name are the `squad:` and `username:` of the soul's
+`.lex/repo.yml`.) **Planned** shape for the rest:
 
 ```yaml
+org: default
 storage_id: default
 media: in-place                          # or a path; absent = the daemon's media volume
 stages: [caption, embed]                 # which of the daemon's stages run on this store
@@ -246,8 +252,8 @@ pan unset '<pan/Image/k7m2p9x4>' rating
 | `isRejected` | `true` or `false` | a reject |
 
 Setting overwrites: an image has at most one of each. Over HTTP the same
-request is `POST /media/{id}/set` with one JSON object keyed by property name,
-and `POST /media/{id}/unset` with a list of names. The three above are the
+request is `POST /pan/media/{id}/set` with one JSON object keyed by property name,
+and `POST /pan/media/{id}/unset` with a list of names. The three above are the
 usual ones, but any property pan.ttl declares on an image can be set the
 same way, including the captions and scene fields the caption stage writes
 and the facts pand records at ingest. pand checks every key against pan.ttl
@@ -276,7 +282,7 @@ pan unset '<pan/Image/k7m2p9x4>' relatedToId='<pan/Image/b3d81c0e>'
 
 A reference outside Pan, such as Horae's `<copia/Moment/id>`, is the
 producer's to write: in the file's XMP before delivery, or afterwards with
-`POST /media/{id}/xmp`. The set route refuses it and says so.
+`POST /pan/media/{id}/xmp`. The set route refuses it and says so.
 
 Since pan.ttl 0.4.24 (2026-11-11) the prompt that asked for a generated
 image or clip has its own field, `pan:renderPrompt`, set like any other and
@@ -313,12 +319,12 @@ masks), the vector index entries for embed and face, and the completion date. Th
 image's XMP is rewritten without the reference, and the stage picks the
 image up again on its next pass. The caption's own fields stay on the image
 when the embed stage is redone; redoing caption replaces them when the new
-caption lands. Over HTTP: `POST /media/{id}/redo` with `{"stage": "embed"}`;
+caption lands. Over HTTP: `POST /pan/media/{id}/redo` with `{"stage": "embed"}`;
 stages are caption, embed, segment, pose, depth, face.
 
 ### Searching
 
-`POST /search` ranks images by how close their embedding is to a query, and
+`POST /pan/search` ranks images by how close their embedding is to a query, and
 takes the query in one of three forms: `vector` (floats in the index's own
 space), `like` (a stored image, `<pan/Image/x>` or its bare id, whose own
 vector is the query; it is left out of its own hits), or `text` (pand sends
@@ -338,11 +344,11 @@ other order cost a scan of every image on a 203k-image store (goodlux,
 2026-11-04). A search by text fails with 503 while the embed endpoint is
 down, since the vector has to come from the same model as the index.
 
-`GET /media/{id}/embedding` returns one image's stored vector as the `.npy`
+`GET /pan/media/{id}/embedding` returns one image's stored vector as the `.npy`
 file pand wrote (float32, shape `(dim,)`), `?index=` naming another
 embedding model's index when a store has more than one.
 
-`GET /stores/{id}/embeddings` returns every vector in a store's index, one
+`GET /pan/{org}/{store}/embeddings` returns every vector in a store's index, one
 line per image (`application/x-ndjson`): `{"id": "<pan/Image/x>",
 "vector": [floats]}`. The `X-Pan-Dim` and `X-Pan-Count` headers say the
 vector length and how many lines follow. `?index=` picks the model as
@@ -377,14 +383,14 @@ face the model found, reached from the image through `pan:faceData` and
 the five landmarks, the head pose, the score and the path of its identity
 vector; the vector itself sits in a second index, named after the face model
 (`buffalo-l`), under the Face record's id rather than the image's, because an
-image has many faces. `GET /faces/{id}/similar?k=10` takes a Face id in any
+image has many faces. `GET /pan/faces/{id}/similar?k=10` takes a Face id in any
 form and answers with the nearest other faces, each with the image it is in
 and a cosine score; the model's own rough line for "same person" is about
 0.4. A Face is not a person: nothing in the graph says whose face it is.
 
 ### Video
 
-An MP4 or MOV delivered to `POST /media` with `Content-Type: video/mp4`
+An MP4 or MOV delivered to `POST /pan/media` with `Content-Type: video/mp4`
 or `video/quicktime` becomes a `pan:Video` (pan.ttl 0.4.22), IRI
 `<pan/Video/id>`, stored as delivered under `video/img/source/`: nothing is
 converted. pand reads the file's own header for `pan:duration` (seconds)
@@ -405,7 +411,7 @@ refused: a file whose XMP box sits before other boxes, since growing it
 would move the picture data and every offset in the header with it; move
 the box to the end (exiftool does) and deliver again.
 
-`GET /media/{id}` streams the file and honours a `Range` header, which is
+`GET /pan/media/{id}` streams the file and honours a `Range` header, which is
 how a browser's player seeks, answering `206` with `Content-Range`. The
 image stages never see a video: caption, embedding, pose, segment, depth
 and face are declared on images. A video embedding is its own stage when
@@ -423,7 +429,7 @@ then failed with the index library's own words. A damaged index now fails
 its first write with the file's path and this:
 
 ```
-POST /stores/s3lk13/indexes/buffalo-l/rebuild
+POST /pan/7r1pl3f0rc3/s3lk13/indexes/buffalo-l/rebuild
 ```
 
 That reads every record in the graph whose `pan:model` is the index name
@@ -456,7 +462,7 @@ written after that; nothing is backfilled.
 A reader that caches a store's images asks what changed:
 
 ```
-GET /stores/s3lk13/images?since=2026-11-06T08:00:00-08:00
+GET /pan/7r1pl3f0rc3/s3lk13/images?since=2026-11-06T08:00:00-08:00
 ```
 
 The answer is one JSON object: `snapshot`, pand's instant to send back as
@@ -470,7 +476,7 @@ during the call comes again next time rather than never; a reader keeps the
 newest state it has seen per image. `gzip` and `zstd` when `Accept-Encoding`
 asks. Adding an image to a set rewrites the image's file, so membership
 changes appear here as rows for the image; a set's own `updated_date` is on
-`GET /imagesets`.
+`GET /pan/imagesets`.
 
 Videos have their own sets, `pan:VideoSet`, since pan.ttl 0.4.26
 (2026-11-12): the clips of one film, say. `pan videoset create|list|show|
@@ -486,17 +492,17 @@ A set's id is its readable name (goodlux, 2026-11-13: the identifier itself
 is the clear name, for both kinds). `pan videoset create
 20261104-uncharted-style-prudhon-chalk "Uncharted, Prudhon chalk style"`
 makes `<pan/VideoSet/20261104-uncharted-style-prudhon-chalk>`; over HTTP
-the same is `{"id": "...", "description": "..."}` to `POST /videosets` or
-`POST /stores/{id}/videosets`, and `/imagesets` the same way. The id is
+the same is `{"id": "...", "description": "..."}` to `POST /pan/videosets` or
+`POST /pan/{org}/{store}/videosets`, and `/imagesets` the same way. The id is
 letters, digits, `-` and `_`, 1 to 200 characters, and must not already be
 a media id or a set of either kind: a taken id is answered 409, a malformed
 one 400, and nothing is written. Without an id the set gets a random
 eight-character one. On the command line a store comes first, `pan videoset
-create <user> <id> "<description>"`; a store's name in the id's place is
-refused by name rather than becoming a set called `s3lk13`.
+create <org/store> <id> "<description>"`; a store in the id's place is refused
+by name.
 
 A set is destroyed with `pan imageset delete '<pan/ImageSet/id>'`, or
-`DELETE /imagesets/{id}` over HTTP. Every member's link to the set is
+`DELETE /pan/imagesets/{id}` over HTTP. Every member's link to the set is
 removed, in the graph and in the member's file, and the set's node and file
 are deleted; the answer lists the members that were unlinked. There is no
 undo, so the command says what it is about to do and asks for the set id
@@ -508,7 +514,7 @@ as one row per member.
 
 A producer's facts are loaded as written, so a producer that changes the
 spelling of its namespace leaves a store with the same field under two
-IRIs. `POST /stores/{id}/rename-namespace` with `{"from": "…", "to": "…"}`
+IRIs. `POST /pan/{org}/{store}/rename-namespace` with `{"from": "…", "to": "…"}`
 moves every fact in that store whose predicate (or IRI value) sits under
 `from` to the same name under `to`, in the graph and in each image's XMP,
 one image at a time. The answer says how many images were rewritten and how
@@ -543,13 +549,13 @@ come out in the wrong order, and a text value and a typed value of the same
 property sort apart. Since that day all six date properties are typed by
 every route and in every file pand writes: the producer's
 `pan:mediaCreatedDate` and `pan:renderRequestDate` (from a file's XMP,
-`POST /media/{id}/xmp` and `POST /media/{id}/set`) and Pan's own
+`POST /pan/media/{id}/xmp` and `POST /pan/media/{id}/set`) and Pan's own
 `createdDate`, `updatedDate`, `producedDate` and `enrichmentCompleteDate`.
 XMP itself still carries a date as plain text; pand puts the type on as it
 reads. The JSON routes return the same strings as before. A SPARQL query
 that compares one of these against a plain string literal matches nothing:
 compare against `"..."^^xsd:dateTime`. A store that held text values from
-before is brought into line with `POST /stores/{id}/retype-dates`, which
+before is brought into line with `POST /pan/{org}/{store}/retype-dates`, which
 changes the graph only, reports per property how many values it retyped,
 and names any value that is not an RFC3339 date with a zone instead of
 touching it.
@@ -559,7 +565,7 @@ touching it.
 A set's creation date and description can be changed after it is made
 (goodlux, 2026-11-15): `pan imageset set '<pan/ImageSet/id>'
 createdDate=2026-11-04T18:30:00-08:00 description="..."`, the same under
-`pan videoset`, or `POST /imagesets/{id}/set` and `/videosets/{id}/set`
+`pan videoset`, or `POST /pan/imagesets/{id}/set` and `/videosets/{id}/set`
 with `{"createdDate": "...", "description": "..."}`, either key or both. The
 date is RFC3339 with a zone and says when the grouping was made; the
 members are not touched and the id does not change. An empty description
@@ -573,11 +579,11 @@ is `pan:title`, Pan's spelling of the base ontology's `subtexture:title`.
 It is never required and pand never makes one up.
 
 - On an image or a video: `pan set '<pan/Image/id>' title="Low tide, north
-  jetty"`, or `title` in the body of `POST /media/{id}/set`. It is written
+  jetty"`, or `title` in the body of `POST /pan/media/{id}/set`. It is written
   into the file's XMP like every other field.
-- On a set: `title` in the body of `POST /imagesets` and `POST /videosets`
+- On a set: `title` in the body of `POST /pan/imagesets` and `POST /pan/videosets`
   when the set is made, or later with `pan imageset set '<pan/ImageSet/id>'
-  title="..."` and `POST /imagesets/{id}/set` (the same under `videoset`).
+  title="..."` and `POST /pan/imagesets/{id}/set` (the same under `videoset`).
   An empty title removes it. A set's title is one line; a line break is
   refused. `pan imageset list` shows a titled set as `title | description`.
 
@@ -587,17 +593,17 @@ title is what a person reads.
 ## Deleting, and the trash
 
 Deleting an image or a video moves it to its store's trash (2026-11-17).
-From outside it is gone at once: `GET /media/{id}` answers 404, and no
+From outside it is gone at once: `GET /pan/media/{id}` answers 404, and no
 search, query or set finds it. On disk it waits in
 `<store>/_ignore/trash/<id>/` for 30 days, and can be brought back.
 
 | to | command | route |
 |---|---|---|
-| see what a delete would move, changing nothing | `pan delete-plan '<pan/Image/id>' …` | `GET /media/{id}/delete-plan` |
-| delete | `pan delete '<pan/Image/id>' …` | `DELETE /media/{id}` |
-| see what is in the trash | `pan trash list [<user>]` | `GET /stores/{id}/trash` |
-| bring one back | `pan trash restore '<pan/Image/id>' …` | `POST /trash/{id}/restore` |
-| remove a store's trash from disk now | `pan trash empty <user>` | `DELETE /stores/{id}/trash` |
+| see what a delete would move, changing nothing | `pan delete-plan '<pan/Image/id>' …` | `GET /pan/media/{id}/delete-plan` |
+| delete | `pan delete '<pan/Image/id>' …` | `DELETE /pan/media/{id}` |
+| see what is in the trash | `pan trash list [<org/store>]` | `GET /pan/{org}/{store}/trash` |
+| bring one back | `pan trash restore '<pan/Image/id>' …` | `POST /pan/trash/{id}/restore` |
+| remove a store's trash from disk now | `pan trash empty <org/store>` | `DELETE /pan/{org}/{store}/trash` |
 
 **What a delete takes.** Everything that exists only because of that one
 media object: the file, the file as it arrived when Pan converted it to
@@ -657,7 +663,7 @@ What pand does with a request is the same for every provider:
 | a token that fails its check | `401`, `WWW-Authenticate: Bearer error="invalid_token"`, and the reason |
 | a token, but no key list on this machine to check it with | answers as always; the caller is unknown |
 
-`GET /whoami` says which provider is configured and who pand takes the
+`GET /pan/whoami` says which provider is configured and who pand takes the
 caller to be.
 
 A server that sends requests for someone, such as a UI, does not hold that
@@ -687,7 +693,7 @@ Knowing the caller changes nothing else yet. pand refuses nobody for who
 they are and records no author on anything. Which callers may read or
 write which store has not been decided.
 
-A SPARQL query stops when its caller goes away. `/stores/{id}/sparql` runs
+A SPARQL query stops when its caller goes away. `/pan/{org}/{store}/sparql` runs
 the query on a blocking thread, and when the HTTP connection closes pand
 cancels it at its next step. Before 2026-11-15 an abandoned query ran to
 its end, and one held a restart open for minutes.

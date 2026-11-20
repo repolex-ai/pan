@@ -60,6 +60,7 @@ pub fn now_local() -> String {
     chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
 }
 
+pub const DEFAULT_ORG: &str = "default";
 pub const DEFAULT_STORAGE_ID: &str = "default";
 pub const DEFAULT_INDEX_ID: &str = "default";
 
@@ -72,6 +73,9 @@ pub const DEFAULT_INDEX_ID: &str = "default";
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct PanYml {
+    /// The org a bare store belongs to: a squad's name for a store the squad
+    /// shares, `default` when absent (goodlux, 2026-11-20).
+    pub org: Option<String>,
     pub storage_id: Option<String>,
     pub storage_root: Option<PathBuf>,
     pub index_id: Option<String>,
@@ -89,6 +93,7 @@ pub struct PanYml {
 #[derive(Debug, Clone)]
 pub struct PanConfig {
     pub root: PathBuf,
+    pub org: String,
     pub storage_id: String,
     pub storage_root_override: Option<PathBuf>,
     pub index_id: String,
@@ -124,6 +129,7 @@ impl PanConfig {
 
         Ok(PanConfig {
             root: root.to_path_buf(),
+            org: yml.org.unwrap_or_else(|| DEFAULT_ORG.to_string()),
             storage_id: yml
                 .storage_id
                 .unwrap_or_else(|| DEFAULT_STORAGE_ID.to_string()),

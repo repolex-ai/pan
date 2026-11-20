@@ -7,7 +7,7 @@
 //!   pand status   say whether one is running, and what it has been doing
 //!   pand check-config [file]
 //!                 read a config file and say whether pand would accept it
-//!   pand move-addresses <user>
+//!   pand move-addresses <org/store>
 //!                 with no pand running: rewrite one store's addresses to
 //!                 begin with the squad and user its soul's .lex/repo.yml
 //!                 names. The store as it was is kept beside the new one.
@@ -81,9 +81,12 @@ fn help() -> String {
          That file lists the stores, the default store, the port and the model endpoints.\n\
          With no config file pand serves one store at ~/.pan and runs no model stages.\n\
          \n\
-         A store is named by its soul's user name (s3lk13, w4r3z), the `username:` line in\n\
-         the soul's .lex/repo.yml. That name is what every URL and every command takes.\n\
-         `pan stores` lists the names while pand is running.\n\
+         Every URL pand answers begins /pan, then the store: /pan/{{org}}/{{store}}/...\n\
+         A soul's store is squad/username (7r1pl3f0rc3/s3lk13), from the `squad:` and\n\
+         `username:` lines in the soul's .lex/repo.yml. Any other store is a folder whose\n\
+         own pan.yml says `org:` and `storage_id:`; each is `default` when not written, so\n\
+         a Pan set up on its own serves default/default. Every command takes that same\n\
+         org/store. `pan stores` lists them while pand is running.\n\
          \n\
          COMMANDS\n\
          \n  \
@@ -121,11 +124,11 @@ fn help() -> String {
                file named above is checked.\n      \
                Use it after editing the config and before `pand restart`.\n\
          \n  \
-           pand move-addresses <user>\n      \
+           pand move-addresses <org/store>\n      \
                Rewrite every address in one store so it begins with the squad and user\n      \
                that the soul's .lex/repo.yml names, for example\n      \
                https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/k7m2p9x4.\n      \
-               <user> is the store's name: its soul's user name, such as s3lk13.\n      \
+               <org/store> names the store, for example 7r1pl3f0rc3/s3lk13.\n      \
                pand must be stopped first; this command refuses to run beside one.\n      \
                It builds a new graph store beside the old one, checks that the two hold\n      \
                the same number of statements, rewrites the store's record files, and\n      \
@@ -198,7 +201,7 @@ fn running_version_and_uptime() -> Option<(String, String)> {
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .ok()?
-        .get(format!("{}/health", cfg.base_url()))
+        .get(format!("{}/pan/health", cfg.base_url()))
         .send()
         .ok()?
         .json()
@@ -249,7 +252,7 @@ fn serve() -> Result<()> {
 /// is running and answering, 1 otherwise — so a script can ask too.
 fn status() -> Result<()> {
     let cfg = pan::daemon::config::DaemonConfig::load()?;
-    let url = format!("{}/health", cfg.base_url());
+    let url = format!("{}/pan/health", cfg.base_url());
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
         .build()?;
@@ -291,13 +294,13 @@ fn status() -> Result<()> {
             );
             if let Some(rows) = h["counts"].as_array() {
                 println!(
-                    "  {:<12} {:>7} {:>7} {:>8} {:>7} {:>6} {:>7}",
+                    "  {:<24} {:>7} {:>7} {:>8} {:>7} {:>6} {:>7}",
                     "store", "images", "thumbs", "captions", "embeds", "poses", "regions"
                 );
                 for r in rows {
                     let g = |k: &str| r[k].as_u64().unwrap_or(0);
                     println!(
-                        "  {:<12} {:>7} {:>7} {:>8} {:>7} {:>6} {:>7}",
+                        "  {:<24} {:>7} {:>7} {:>8} {:>7} {:>6} {:>7}",
                         r["store"].as_str().unwrap_or("?"),
                         g("images"),
                         g("thumbnails"),
@@ -465,7 +468,7 @@ fn move_addresses(store_id: &str) -> Result<()> {
     let entries = pan::daemon::registry::resolve_all(&cfg.stores)?;
     let Some(entry) = entries.iter().find(|e| e.id == store_id) else {
         let known: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
-        anyhow::bail!("there is no store named {store_id}. A store is named by its soul's user name; the stores in the config are: {}", known.join(", "));
+        anyhow::bail!("there is no store named {store_id}. A store is named org/store, for a soul squad/username; the stores in the config are: {}", known.join(", "));
     };
     let layout = pan::layout::PanLayout::resolve(&entry.root, cfg.media_root_for(&entry.id).as_deref());
     let declared = pan::address::declared_at(&entry.root)?.addresses;

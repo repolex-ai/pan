@@ -87,34 +87,34 @@ fn get(port: u16, path: &str, bearer: Option<&str>) -> (u16, Option<String>, ser
 #[test]
 fn with_no_identity_block_pand_reads_no_token_at_all() {
     let (_dir, port, _rt, _stop) = start("");
-    let (status, _, who) = get(port, "/whoami", None);
+    let (status, _, who) = get(port, "/pan/whoami", None);
     assert_eq!((status, who["identity"].as_str()), (200, Some("off")));
     assert!(who.get("caller").is_none());
     // Even nonsense in the header changes nothing: nothing is checking.
-    let (status, _, who) = get(port, "/whoami", Some("nonsense"));
+    let (status, _, who) = get(port, "/pan/whoami", Some("nonsense"));
     assert_eq!(status, 200);
     assert!(who.get("caller").is_none());
-    assert_eq!(get(port, "/stores", Some("nonsense")).0, 200);
+    assert_eq!(get(port, "/pan/stores", Some("nonsense")).0, 200);
 }
 
 #[test]
 fn the_subtexture_provider_names_the_caller_and_refuses_only_a_broken_token() {
     let (_dir, port, _rt, _stop) = start("identity:\n  provider: subtexture\n  keys: {DIR}/jwks.json\n");
     // Nobody said: unknown, and served.
-    let (status, _, who) = get(port, "/whoami", None);
+    let (status, _, who) = get(port, "/pan/whoami", None);
     assert_eq!((status, who["identity"].as_str()), (200, Some("subtexture")));
     assert!(who.get("caller").is_none());
-    assert_eq!(get(port, "/stores", None).0, 200);
+    assert_eq!(get(port, "/pan/stores", None).0, 200);
     // A good token: the agent, on /whoami and on an ordinary route alike.
     let good = token("subtexture");
-    let (status, _, who) = get(port, "/whoami", Some(&good));
+    let (status, _, who) = get(port, "/pan/whoami", Some(&good));
     assert_eq!(status, 200);
     assert_eq!(who["caller"], format!("https://repolex.ai/soul/Soul/{KID}"));
-    assert_eq!(get(port, "/stores", Some(&good)).0, 200);
+    assert_eq!(get(port, "/pan/stores", Some(&good)).0, 200);
     // A token that fails its check: 401 with the standard challenge, on any
     // route, and a reason a person can act on.
     for bad in [token("elsewhere"), "nonsense".to_string()] {
-        let (status, challenge, body) = get(port, "/stores", Some(&bad));
+        let (status, challenge, body) = get(port, "/pan/stores", Some(&bad));
         assert_eq!(status, 401, "{body}");
         // The challenge every Subtexture daemon sends (RFC 6750), with the reason.
         let challenge = challenge.unwrap_or_default();

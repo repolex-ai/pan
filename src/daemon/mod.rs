@@ -100,12 +100,12 @@ impl Daemon {
                 warn_if_not_ignored(&e.declared);
             }
             let media_root = cfg.media_root_for(&e.id);
-            let pan = Pan::open_with(&e.root, &e.id, media_root.as_deref())
+            let pan = Pan::open_with(&e.root, &e.name, media_root.as_deref())
                 .with_context(|| format!("open store {} at {}", e.id, e.root.display()))?;
             // The Instance is whatever pand is running over: every store it
             // opens carries this daemon's pan:Instance node (goodlux,
             // 2026-09-17; pan issue #28).
-            pan.declare_instance(&instance)
+            pan.declare_instance(&instance, &e.id)
                 .with_context(|| format!("declare instance in store {}", e.id))?;
             tracing::info!(id = %e.id, root = %e.root.display(), media = %pan.layout.media_root.display(), instance = %instance.id(), "store open");
             stores.push(Arc::new(StoreHandle { entry: e, pan }));
@@ -149,11 +149,11 @@ impl Daemon {
         })
     }
 
-    /// The store with this name, exactly as written: a soul's user name
-    /// (`s3lk13`), or a bare store's own name. Nothing else answers: not the
-    /// genesis hash and not any cut of it (goodlux, 2026-11-20).
-    pub fn store(&self, name: &str) -> Option<Arc<StoreHandle>> {
-        self.stores.iter().find(|s| s.entry.id == name).cloned()
+    /// The store with this id, `org/name` exactly as written
+    /// (`7r1pl3f0rc3/s3lk13`). Nothing else answers: not the name alone, not
+    /// the genesis hash and not any cut of it (goodlux, 2026-11-20).
+    pub fn store(&self, id: &str) -> Option<Arc<StoreHandle>> {
+        self.stores.iter().find(|s| s.entry.id == id).cloned()
     }
 
     /// The store a request means: the named one, or the default when none is
@@ -168,8 +168,8 @@ impl Daemon {
             Some(name) => self.store(name).ok_or_else(|| {
                 let known: Vec<&str> = self.stores.iter().map(|s| s.entry.id.as_str()).collect();
                 anyhow!(
-                    "there is no store named {name}. A store is named by its soul's user name; \
-                     the stores here are: {}",
+                    "there is no store named {name}. A store is named org/store, \
+                     for a soul squad/username; the stores here are: {}",
                     known.join(", ")
                 )
             }),
@@ -345,12 +345,12 @@ mod name_tests {
         std::fs::write(&cfg_path, format!("stores:\n  - {}\n", repo.display())).unwrap();
         let d = Daemon::open(DaemonConfig::load_from(&cfg_path).unwrap()).unwrap();
 
-        assert_eq!(d.default_id, "s3lk13");
-        assert!(d.store_for(Some("s3lk13")).is_ok());
-        for hash in ["700c5b", "700c5bd4a969723107c1b92b83c0f1ec1497d9d4"] {
+        assert_eq!(d.default_id, "testsquad/s3lk13");
+        assert!(d.store_for(Some("testsquad/s3lk13")).is_ok());
+        for hash in ["700c5b", "700c5bd4a969723107c1b92b83c0f1ec1497d9d4", "testsquad/700c5b", "s3lk13"] {
             let why = d.store_for(Some(hash)).err().expect("a hash names no store").to_string();
             assert!(why.contains("there is no store named"), "{why}");
-            assert!(why.contains("s3lk13"), "the refusal lists the names: {why}");
+            assert!(why.contains("testsquad/s3lk13"), "the refusal lists the names: {why}");
         }
         let store = d.store_for(None).unwrap();
         let named = match store

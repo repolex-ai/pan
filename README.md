@@ -42,7 +42,7 @@ pand status
 pan stores
 
 # 8. Open interactive API docs
-open http://127.0.0.1:7401/swagger-ui
+open http://127.0.0.1:7401/pan/swagger-ui
 ```
 
 ---
