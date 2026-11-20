@@ -11,6 +11,8 @@
 //! - Identity is `pan:id`, the Thing's IRI, spelled pan: in the graph as in
 //!   the file (the universal id by owl:equivalentProperty; goodlux, 2026-09-17)
 //!   `https://repolex.ai/pan/Image/<id>`, assigned once, never content-derived.
+//!   A store that belongs to a squad and user carries them in every address,
+//!   `https://repolex.ai/<squad>/<user>/pan/Image/<id>` (see `address.rs`).
 //! - Facts live in the DEFAULT graph. No graph names.
 //! - Ingest order: bytes on disk (with Pan's XMP written into them) → thumbnail
 //!   → ONE graph transaction. An object exists only after that commit.
@@ -32,6 +34,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
+pub mod address;
+pub mod migrate;
 pub mod config;
 pub mod convert;
 pub mod daemon;
@@ -70,6 +74,7 @@ pub fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     })
 }
 
+pub use address::Addresses;
 pub use config::{now_local, PanConfig, GIT_LEX_NS, PAN_MEDIA_NS, PAN_NS};
 pub use facts::Facts;
 pub use imageset::ImageSet;
@@ -137,6 +142,42 @@ const IDENTITY_PREDICATES: [&str; 3] = [
     "https://repolex.ai/ontology/subtexture/id",
 ];
 
+/// The file in a store's `_ignore` directory that says a move of the
+/// store's addresses was started and has not finished. The tool that moves
+/// them creates it first and removes it last.
+pub const ADDRESS_MOVE_MARKER: &str = migrate::IN_PROGRESS;
+
+/// The root the data in a store is under, read from the names of its
+/// graphs: the one whose name starts with `https://repolex.ai/` and ends
+/// with `pan/NamedGraph/pan`. None for a store that holds no such graph
+/// yet. More than one is an error that names them: a store holds one shape
+/// of address.
+fn stored_root(store: &Store) -> Result<Option<Addresses>> {
+    let mut found: Vec<String> = Vec::new();
+    for g in store.named_graphs() {
+        if let NamedOrBlankNode::NamedNode(n) = g.context("read the store's graph names")? {
+            if Addresses::root_of_graph_name(n.as_str()).is_some() {
+                found.push(n.into_string());
+            }
+        }
+    }
+    found.sort();
+    match found.as_slice() {
+        [] => Ok(None),
+        [one] => {
+            let root = Addresses::root_of_graph_name(one).unwrap_or_default();
+            Addresses::from_root(root)
+                .map(Some)
+                .with_context(|| format!("the store holds the graph <{one}>"))
+        }
+        many => Err(anyhow!(
+            "the store holds {} Pan graphs under different roots, and it may hold one: {}. The store was not opened.",
+            many.len(),
+            many.iter().map(|g| format!("<{g}>")).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
 /// What belongs to one media object and to nothing else. See
 /// [`Pan::belongings`].
 pub(crate) struct Belongings {
@@ -148,16 +189,6 @@ pub(crate) struct Belongings {
     pub face_ids: Vec<String>,
     /// Every statement whose subject is one of `nodes`.
     pub statements: Vec<Quad>,
-}
-
-/// The angle-bracket form of a pan identity, as it appears everywhere a
-/// person or another tool sees it: `<pan/Image/k7m2p9x4>` — the same notation
-/// git-lex uses for every other Thing.
-pub fn bracket_iri(iri: &str) -> String {
-    match iri.strip_prefix("https://repolex.ai/") {
-        Some(rest) => format!("<{rest}>"),
-        None => iri.to_string(),
-    }
 }
 
 /// Write a file so that no reader ever sees it half done: bytes go to
@@ -177,21 +208,6 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         return Err(e).with_context(|| format!("rename {} → {}", tmp.display(), path.display()));
     }
     Ok(())
-}
-
-/// The inverse of [`bracket_iri`]: the git-lex reference form `<ns/Class/id>`
-/// (how frontmatter — and a producer's XMP field — writes a reference) to the
-/// full IRI `https://repolex.ai/ns/Class/id`. None if the text is not that
-/// form: no brackets, fewer than three segments, or whitespace inside.
-pub fn iri_from_bracket(text: &str) -> Option<String> {
-    let inner = text.trim().strip_prefix('<')?.strip_suffix('>')?;
-    if inner.is_empty() || inner.chars().any(char::is_whitespace) || inner.starts_with('/') {
-        return None;
-    }
-    if inner.split('/').filter(|s| !s.is_empty()).count() < 3 {
-        return None;
-    }
-    Some(format!("https://repolex.ai/{inner}"))
 }
 
 /// The dates a producer may write in Pan's namespace, each at most one and
@@ -247,7 +263,10 @@ pub struct RetypedDates {
 }
 
 /// Accept an identity in any form a caller hands over — `<pan/Image/x>`, the
-/// full IRI, or the bare id — and return the bare id.
+/// full IRI, or the bare id — and return the bare id. The id is the last
+/// segment, so the store's root makes no difference: a store whose
+/// addresses carry a squad and user still takes the address without them,
+/// `https://repolex.ai/pan/Image/x`, from a caller that learned it earlier.
 pub fn bare_id(given: &str) -> String {
     let s = given.trim();
     let s = s
@@ -302,8 +321,8 @@ pub(crate) fn media_class(media_type: &str) -> &str {
     }
 }
 
-pub(crate) fn media_subject_iri(media_type: &str, id: &str) -> Result<NamedNode> {
-    NamedNode::new(format!("{PAN_MEDIA_NS}{}/{id}", media_class(media_type)))
+pub(crate) fn media_subject_iri(addr: &Addresses, media_type: &str, id: &str) -> Result<NamedNode> {
+    NamedNode::new(addr.instance_iri(media_class(media_type), id))
         .map_err(|e| anyhow!("invalid media IRI: {e}"))
 }
 
@@ -857,12 +876,14 @@ fn link_values(value: &serde_json::Value) -> Result<Vec<String>> {
     }
 }
 
-/// `<pan/Class/id>` or the full IRI as a node, without looking it up.
-fn link_node(text: &str) -> Result<NamedNode> {
+/// `<pan/Class/id>` or the full IRI as a node, without looking it up. A
+/// reference resolves against the store's root; a full Pan address in the
+/// shape with no squad and user names this store's own thing.
+fn link_node(addr: &Addresses, text: &str) -> Result<NamedNode> {
     let iri = if text.starts_with("https://") || text.starts_with("http://") {
-        text.trim().to_string()
+        addr.own_form(text.trim())
     } else {
-        iri_from_bracket(text).ok_or_else(|| {
+        addr.iri_from_bracket(text).ok_or_else(|| {
             anyhow!(
                 "relatedToId={text} is not a reference; write it as <pan/ImageSet/id>, <pan/VideoSet/id>, <pan/Image/id> or <pan/Video/id>. Nothing was changed."
             )
@@ -1257,6 +1278,13 @@ pub struct Pan {
     /// The store's own identity: six characters, the start of a soul's genesis
     /// SHA or of a bare store id (goodlux, 2026-09-18).
     pub store_id: String,
+    /// The root every address and the graph name of this store are built
+    /// on. Fixed at open, the same until the store is closed.
+    addr: Addresses,
+    /// Who may read the store, from the repo's `.lex/repo.yml`.
+    visibility: address::Visibility,
+    /// `(root the stored data has, root the repo declares)` when they differ.
+    addresses_to_move: Option<(String, String)>,
     store: Store,
     indexes: Mutex<HashMap<String, VectorIndex>>,
     /// The ladder's work list, built from the graph when first asked and
@@ -1307,12 +1335,42 @@ impl Pan {
         fs::create_dir_all(&layout.hnsw_root).context("create hnsw root")?;
         fs::create_dir_all(&layout.media_root)
             .with_context(|| format!("create media root {}", layout.media_root.display()))?;
+        // A move of this store's addresses rewrites the graph and the files
+        // in steps. Opened in between, the store would hold two shapes of
+        // address at once, so it stays shut until the move has run through.
+        let move_marker = layout.pocket.join(ADDRESS_MOVE_MARKER);
+        if move_marker.exists() {
+            return Err(anyhow!(
+                "a move of this store's addresses was started and not finished ({} exists). The store must not be opened until the move is run again to completion; that removes the file.",
+                move_marker.display()
+            ));
+        }
+        let declared = address::declared_at(root)?;
         let store = Store::open(&layout.oxigraph_root)
             .with_context(|| format!("open oxigraph at {}", layout.oxigraph_root.display()))?;
+        // The root the store uses is the one its data already has; a new
+        // store takes the one its repo declares. A store never holds two.
+        let (addr, addresses_to_move) = match stored_root(&store)? {
+            Some(stored) if stored != declared.addresses => {
+                tracing::warn!(
+                    store = %store_id,
+                    stored_root = %stored.root(),
+                    declared_root = %declared.addresses.root(),
+                    "the store's data is under one root and its repo declares another; the store's addresses have not been moved yet, and it is opened under the root its data has"
+                );
+                let pair = (stored.root().to_string(), declared.addresses.root().to_string());
+                (stored, Some(pair))
+            }
+            Some(stored) => (stored, None),
+            None => (declared.addresses, None),
+        };
         let pan = Pan {
             cfg,
             layout,
             store_id: store_id.to_string(),
+            addr,
+            visibility: declared.visibility,
+            addresses_to_move,
             store,
             indexes: Mutex::new(HashMap::new()),
             work: Mutex::new(None),
@@ -1328,6 +1386,20 @@ impl Pan {
             tracing::info!(store = %store_id, imagesets = sets, "imagesets loaded from files");
         }
         Ok(pan)
+    }
+
+    /// The root this store's addresses are built on, and the forms derived
+    /// from it.
+    pub fn addresses(&self) -> &Addresses {
+        &self.addr
+    }
+
+    /// `(stored root, declared root)` when the data in the store is under
+    /// one root and the repo's `.lex/repo.yml` declares another: the store
+    /// is open under the stored root and its addresses are waiting to be
+    /// moved. None when the two agree.
+    pub fn addresses_to_move(&self) -> Option<(String, String)> {
+        self.addresses_to_move.clone()
     }
 
     /// Forget every embedding in this store — the records, the reference
@@ -1349,7 +1421,7 @@ impl Pan {
             "PREFIX pan: <{PAN_NS}>\n\
              WITH <{g}> DELETE {{ ?v pan:item ?e . ?e ?p ?o }} WHERE {{ ?s pan:vectorData ?v . ?v pan:item ?e . ?e ?p ?o }} ;\n\
              WITH <{g}> DELETE {{ ?s pan:vectorData ?v . ?v ?p ?o }} WHERE {{ ?s pan:vectorData ?v . ?v ?p ?o }}",
-            g = crate::config::PAN_GRAPH_IRI
+            g = self.addr.graph_iri()
         );
         self.store
             .update(&up)
@@ -1381,8 +1453,9 @@ impl Pan {
 
     /// The store node `<pan/Store/<id>>`: type, identity, media root. Replaces
     /// a stale media root (the volume moved) rather than adding a second one.
+    /// Also the description of the store's graph, in the unnamed graph.
     fn declare_store(&self) -> Result<()> {
-        let node = NamedNode::new(format!("{PAN_MEDIA_NS}Store/{}", self.store_id))
+        let node = NamedNode::new(self.addr.instance_iri("Store", &self.store_id))
             .map_err(|e| anyhow!("store IRI: {e}"))?;
         let media_root = self.layout.media_root.to_string_lossy().to_string();
         let mut t = self
@@ -1400,7 +1473,7 @@ impl Pan {
                 Some((&node).into()),
                 None,
                 None,
-                Some(crate::config::pan_graph().as_ref()),
+                Some(self.addr.graph().as_ref()),
             )
             .filter_map(|q| q.ok())
             .filter(|q| {
@@ -1420,7 +1493,7 @@ impl Pan {
         // and its media root), each an index lookup. Until 2026-11-11 this
         // walked every quad in the graph, which on a store of 221,000
         // images was seven of the eight minutes pand took to start.
-        let store_prefix = format!("{PAN_MEDIA_NS}Store/");
+        let store_prefix = format!("{}Store/", self.addr.media_ns());
         let mut stale_subjects: Vec<NamedNode> = Vec::new();
         for (pred, obj) in [
             (rdf_type(), Some(pan_iri("Store"))),
@@ -1432,7 +1505,7 @@ impl Pan {
                     None,
                     Some((&pred).into()),
                     obj.as_ref().map(|o| o.into()),
-                    Some(crate::config::pan_graph().as_ref()),
+                    Some(self.addr.graph().as_ref()),
                 )
                 .filter_map(|q| q.ok())
             {
@@ -1454,7 +1527,7 @@ impl Pan {
                     Some(subject.into()),
                     None,
                     None,
-                    Some(crate::config::pan_graph().as_ref()),
+                    Some(self.addr.graph().as_ref()),
                 )
                 .filter_map(|q| q.ok())
                 .collect();
@@ -1467,23 +1540,53 @@ impl Pan {
                 node.clone(),
                 rdf_type(),
                 pan_iri("Store"),
-                crate::config::pan_graph(),
+                self.addr.graph(),
             )
             .as_ref(),
         );
-        t.insert(enrich::self_id_quad(&node)?.as_ref());
+        t.insert(enrich::self_id_quad(&self.addr, &node)?.as_ref());
         t.insert(self.quad(&node, "mediaRoot", &media_root).as_ref());
-        // The graph says what it is: <pan/NamedGraph/pan> a pan:NamedGraph
-        // (pan.ttl 0.4.18). One fact; the node's IRI is the graph's name.
-        t.insert(
-            Quad::new(
-                NamedNode::new_unchecked(crate::config::PAN_GRAPH_IRI),
-                NamedNode::new_unchecked(RDF_TYPE),
-                NamedNode::new_unchecked(format!("{PAN_NS}NamedGraph")),
-                crate::config::pan_graph(),
-            )
-            .as_ref(),
-        );
+        // The graph's own description is kept in the unnamed graph, never
+        // inside the graph it describes (goodlux, 2026-11-19): what the
+        // graph is and, for a store with an owner, whose it is and who may
+        // read it. One left inside the graph by an older pand is removed,
+        // and the owner and visibility are rewritten, so each has exactly
+        // one value. Nothing else is ever written to the unnamed graph.
+        let graph_node = self.addr.graph_node();
+        let mut description = vec![(rdf_type(), Term::from(pan_iri("NamedGraph")))];
+        if let Some(owner) = self.addr.owner_iri() {
+            description.push((
+                pan_iri("owner"),
+                NamedNode::new(owner).map_err(|e| anyhow!("owner IRI: {e}"))?.into(),
+            ));
+            description.push((
+                pan_iri("visibility"),
+                Literal::new_simple_literal(self.visibility.as_str()).into(),
+            ));
+        }
+        for home in [oxigraph::model::GraphName::DefaultGraph, self.addr.graph()] {
+            for predicate in [rdf_type(), pan_iri("owner"), pan_iri("visibility")] {
+                let stale: Vec<Quad> = self
+                    .store
+                    .quads_for_pattern(
+                        Some((&graph_node).into()),
+                        Some(predicate.as_ref()),
+                        None,
+                        Some(home.as_ref()),
+                    )
+                    .collect::<std::result::Result<_, _>>()
+                    .context("read the graph's description")?;
+                for q in &stale {
+                    t.remove(q.as_ref());
+                }
+            }
+        }
+        for (predicate, value) in &description {
+            t.insert(
+                Quad::new(graph_node.clone(), predicate.clone(), value.clone(), oxigraph::model::GraphName::DefaultGraph)
+                    .as_ref(),
+            );
+        }
         t.commit().context("commit store node")?;
         Ok(())
     }
@@ -1507,7 +1610,7 @@ impl Pan {
             return Ok(None);
         }
         for class in ["Image", "Video", "Media"] {
-            let cand = NamedNode::new(format!("{PAN_MEDIA_NS}{class}/{id}"))
+            let cand = NamedNode::new(self.addr.instance_iri(class, id))
                 .map_err(|e| anyhow!("candidate IRI: {e}"))?;
             let exists = self
                 .store
@@ -1515,7 +1618,7 @@ impl Pan {
                     Some((&cand).into()),
                     Some(rdf_type().as_ref()),
                     None,
-                    Some(crate::config::pan_graph().as_ref()),
+                    Some(self.addr.graph().as_ref()),
                 )
                 .next()
                 .is_some();
@@ -1620,7 +1723,7 @@ impl Pan {
         let png = xmp::is_png(bytes);
 
         let id = self.mint_pan_id()?;
-        let subject = media_subject_iri(&media_type, &id)?;
+        let subject = media_subject_iri(&self.addr, &media_type, &id)?;
         let created_date = now_local();
         let shard = created_date
             .get(0..10)
@@ -1643,9 +1746,9 @@ impl Pan {
                 subject.clone(),
                 rdf_type(),
                 pan_iri(media_class(&media_type)),
-                crate::config::pan_graph(),
+                self.addr.graph(),
             ),
-            enrich::self_id_quad(&subject)?,
+            enrich::self_id_quad(&self.addr, &subject)?,
             self.quad(&subject, "mediaPath", &rel_path),
             // When it came to be: pan:createdDate, the same spelling the file
             // carries (goodlux, 2026-09-17: the graph stores pan:, never git-lex:).
@@ -1688,7 +1791,7 @@ impl Pan {
             None
         };
         let arrived_statements = match &existing_packet {
-            Some(packet) => xmp::load_packet_statements(packet, subject.as_str())?,
+            Some(packet) => xmp::load_packet_statements(packet, subject.as_str(), &self.addr)?,
             None => Vec::new(),
         };
         quads.extend(arrived_statements.iter().cloned());
@@ -1807,21 +1910,21 @@ impl Pan {
                         thumbnail::THUMB_MAX_EDGE,
                     );
                     let tid = gen_pan_id();
-                    let tnode = NamedNode::new(format!("{PAN_MEDIA_NS}Thumbnail/{tid}"))
+                    let tnode = NamedNode::new(self.addr.instance_iri("Thumbnail", &tid))
                         .map_err(|e| anyhow!("thumbnail IRI: {e}"))?;
                     quads.push(Quad::new(
                         subject.clone(),
                         pan_iri("thumbnail"),
                         tnode.clone(),
-                        crate::config::pan_graph(),
+                        self.addr.graph(),
                     ));
                     quads.push(Quad::new(
                         tnode.clone(),
                         rdf_type(),
                         pan_iri("Thumbnail"),
-                        crate::config::pan_graph(),
+                        self.addr.graph(),
                     ));
-                    quads.push(enrich::self_id_quad(&tnode)?);
+                    quads.push(enrich::self_id_quad(&self.addr, &tnode)?);
                     quads.push(self.quad(&tnode, "path", &rel));
                     quads.push(self.quad(&tnode, "width", &t.width.to_string()));
                     quads.push(self.quad(&tnode, "height", &t.height.to_string()));
@@ -1851,7 +1954,7 @@ impl Pan {
                     scratch.insert(q.as_ref()).context("scratch insert")?;
                 }
                 let pan_desc =
-                    xmp::build_pan_description(&self.image_packet_from(&scratch, &subject)?);
+                    xmp::build_pan_description(&self.image_packet_from(&scratch, &subject)?, &self.addr);
                 let packet = xmp::compose_packet(existing_packet.as_deref(), &pan_desc);
                 let written = xmp::write_packet_into_png_bytes(bytes, &packet)?;
                 write_atomic(&abs_path, &written)
@@ -1863,7 +1966,7 @@ impl Pan {
                     scratch.insert(q.as_ref()).context("scratch insert")?;
                 }
                 let pan_desc =
-                    xmp::build_pan_description(&self.image_packet_from(&scratch, &subject)?);
+                    xmp::build_pan_description(&self.image_packet_from(&scratch, &subject)?, &self.addr);
                 let packet = xmp::compose_packet(existing_packet.as_deref(), &pan_desc);
                 let written = video::with_xmp(bytes, &packet)
                     .with_context(|| "put the XMP box on the video; nothing was stored")?;
@@ -2040,7 +2143,7 @@ impl Pan {
                     Some((&subject).into()),
                     Some(pan_iri(local).as_ref()),
                     None,
-                    Some(crate::config::pan_graph().as_ref()),
+                    Some(self.addr.graph().as_ref()),
                 )
                 .next()
                 .is_some()
@@ -2126,16 +2229,16 @@ impl Pan {
         let Some(subject) = self.subject_for(id)? else {
             return Ok(vec![]);
         };
-        Self::facts_of(&self.store, &subject)
+        self.facts_of(&self.store, &subject)
     }
 
-    fn facts_of(store: &Store, subject: &NamedNode) -> Result<NodeFacts> {
+    fn facts_of(&self, store: &Store, subject: &NamedNode) -> Result<NodeFacts> {
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
         for quad in store.quads_for_pattern(
             Some(subject.into()),
             None,
             None,
-            Some(crate::config::pan_graph().as_ref()),
+            Some(self.addr.graph().as_ref()),
         ) {
             let quad = quad.context("read facts")?;
             map.entry(quad.predicate.as_str().to_string())
@@ -2157,7 +2260,7 @@ impl Pan {
                 Some((&node).into()),
                 Some(pan_iri(local).as_ref()),
                 None,
-                Some(crate::config::pan_graph().as_ref()),
+                Some(self.addr.graph().as_ref()),
             )
             .next();
         match first {
@@ -2272,7 +2375,7 @@ impl Pan {
                 Some((&subject).into()),
                 Some(pan_iri("enrichmentCompleteDate").as_ref()),
                 None,
-                Some(crate::config::pan_graph().as_ref()),
+                Some(self.addr.graph().as_ref()),
             )
             .next()
             .is_some();
@@ -2292,7 +2395,7 @@ impl Pan {
         let Some(subject) = self.subject_for(id)? else {
             return Err(anyhow!("id not found: {id}"));
         };
-        let quads = facts.into_quads(&subject, &self.cfg.prefixes, &self.cfg.default_prefix)?;
+        let quads = facts.into_quads(&subject, &self.cfg.prefixes, &self.cfg.default_prefix, &self.addr)?;
         self.insert_quads(&quads)?;
         self.restamp(id)
     }
@@ -2454,10 +2557,10 @@ impl Pan {
         if let Some(req) = request {
             r = r.with_request(req.clone());
         }
-        write_atomic(&abs, enrich::build_data_file(&r.iri(), records)?.as_bytes())
+        write_atomic(&abs, enrich::build_data_file(&self.addr, &r.iri(&self.addr), records)?.as_bytes())
             .with_context(|| format!("write {}", abs.display()))?;
-        let mut quads = enrich::ref_quads(subject.as_str(), ref_local, &r)?;
-        quads.extend(enrich::record_quads(&r.iri(), records)?);
+        let mut quads = enrich::ref_quads(&self.addr, subject.as_str(), ref_local, &r)?;
+        quads.extend(enrich::record_quads(&self.addr, &r.iri(&self.addr), records)?);
         if let Err(e) = self.insert_quads(&quads) {
             let _ = fs::remove_file(&abs);
             return Err(e);
@@ -2530,11 +2633,11 @@ impl Pan {
         }
         write_atomic(
             &abs,
-            enrich::build_data_file(&r.iri(), std::slice::from_ref(&rec))?.as_bytes(),
+            enrich::build_data_file(&self.addr, &r.iri(&self.addr), std::slice::from_ref(&rec))?.as_bytes(),
         )
         .with_context(|| format!("write {}", abs.display()))?;
-        let mut quads = enrich::ref_quads(subject.as_str(), "vectorData", &r)?;
-        quads.extend(enrich::record_quads(&r.iri(), std::slice::from_ref(&rec))?);
+        let mut quads = enrich::ref_quads(&self.addr, subject.as_str(), "vectorData", &r)?;
+        quads.extend(enrich::record_quads(&self.addr, &r.iri(&self.addr), std::slice::from_ref(&rec))?);
         if let Err(e) = self.insert_quads(&quads) {
             let _ = fs::remove_file(&abs);
             return Err(e);
@@ -2562,7 +2665,7 @@ impl Pan {
                     Some((&subject).into()),
                     Some(pan_iri(local).as_ref()),
                     None,
-                    Some(crate::config::pan_graph().as_ref()),
+                    Some(self.addr.graph().as_ref()),
                 )
                 .collect::<std::result::Result<_, _>>()
                 .with_context(|| format!("read {local}"))?;
@@ -2661,7 +2764,7 @@ impl Pan {
                     Some((&subject).into()),
                     Some(pan_iri(local).as_ref()),
                     None,
-                    Some(crate::config::pan_graph().as_ref()),
+                    Some(self.addr.graph().as_ref()),
                 )
                 .collect::<std::result::Result<_, _>>()
                 .with_context(|| format!("read {local}"))?;
@@ -2672,7 +2775,7 @@ impl Pan {
                 subject.clone(),
                 pan_iri(local),
                 lit.clone(),
-                crate::config::pan_graph(),
+                self.addr.graph(),
             );
             t.insert(new.as_ref());
             previous.extend(old);
@@ -2722,7 +2825,7 @@ impl Pan {
             .iter()
             .filter(|q| q.predicate.as_str() == related)
             .filter_map(|q| match &q.object {
-                Term::NamedNode(n) => imageset::set_kind_of_iri(n.as_str()),
+                Term::NamedNode(n) => imageset::set_kind_of_iri(&self.addr, n.as_str()),
                 _ => None,
             })
             .collect();
@@ -2759,13 +2862,13 @@ impl Pan {
     }
 
     fn link_edge(&self, id: &str, subject: &NamedNode, target: &str) -> Result<Quad> {
-        let node = link_node(target)?;
-        if node.as_str().strip_prefix(PAN_MEDIA_NS).is_none() {
+        let node = link_node(&self.addr, target)?;
+        if !node.as_str().starts_with(&self.addr.media_ns()) {
             return Err(anyhow!(
                 "relatedToId={target} names something outside Pan; that link is the producer's to write, in the file's XMP or with POST /media/{{id}}/xmp. Nothing was changed."
             ));
         }
-        if let Some((kind, set_id)) = imageset::set_kind_of_iri(node.as_str()) {
+        if let Some((kind, set_id)) = imageset::set_kind_of_iri(&self.addr, node.as_str()) {
             return self.mediaset_edge(kind, &set_id, id);
         }
         if &node == subject {
@@ -2779,7 +2882,7 @@ impl Pan {
                 subject.clone(),
                 pan_iri("relatedToId"),
                 node,
-                crate::config::pan_graph(),
+                self.addr.graph(),
             )),
             _ => Err(anyhow!(
                 "relatedToId={target} is not an image, video or set in this store. Nothing was changed."
@@ -2811,12 +2914,12 @@ impl Pan {
         let mut plain: Vec<&String> = Vec::new();
         for local in locals {
             if let Some(target) = local.strip_prefix("relatedToId=") {
-                let node = link_node(target)?;
+                let node = link_node(&self.addr, target)?;
                 link_removals.push(Quad::new(
                     subject.clone(),
                     pan_iri("relatedToId"),
                     node,
-                    crate::config::pan_graph(),
+                    self.addr.graph(),
                 ));
             } else if local == "relatedToId" {
                 return Err(anyhow!(
@@ -2842,7 +2945,7 @@ impl Pan {
                     Some((&subject).into()),
                     Some(pan_iri(local).as_ref()),
                     None,
-                    Some(crate::config::pan_graph().as_ref()),
+                    Some(self.addr.graph().as_ref()),
                 )
                 .collect::<std::result::Result<_, _>>()
                 .with_context(|| format!("read {local}"))?;
@@ -2910,7 +3013,7 @@ impl Pan {
                         Some((&node).into()),
                         Some(pan_iri("item").as_ref()),
                         None,
-                        Some(crate::config::pan_graph().as_ref()),
+                        Some(self.addr.graph().as_ref()),
                     )
                     .filter_map(|q| q.ok())
                     .filter_map(|q| match q.object {
@@ -2938,7 +3041,7 @@ impl Pan {
                 Some(s.into()),
                 None,
                 None,
-                Some(crate::config::pan_graph().as_ref()),
+                Some(self.addr.graph().as_ref()),
             ) {
                 statements.push(q.context("read statements")?);
             }
@@ -3037,7 +3140,7 @@ impl Pan {
         if nodes.is_empty() {
             return Ok(report);
         }
-        let g = crate::config::pan_graph();
+        let g = self.addr.graph();
         let mut rels: Vec<String> = Vec::new();
         let mut linked: Vec<NamedNode> = Vec::new();
         let mut models: Vec<String> = Vec::new();
@@ -3560,7 +3663,7 @@ impl Pan {
                     Some(subject.into()),
                     Some(pan_iri("updatedDate").as_ref()),
                     None,
-                    Some(crate::config::pan_graph().as_ref()),
+                    Some(self.addr.graph().as_ref()),
                 )
                 .collect::<std::result::Result<_, _>>()
                 .context("read updatedDate")?;
@@ -3695,8 +3798,9 @@ impl Pan {
     /// when the ontology gains a name.
     ///
     /// Not done here: a saved query's parameters and the short addresses
-    /// that name another store. Pan declares no parameter yet and its stored
-    /// addresses do not carry a store's name yet.
+    /// that name another store. Pan declares no parameter yet, and an
+    /// address in the query text is compared as written: a caller writes
+    /// the store's full addresses, root included.
     ///
     /// Besides the answer, the names the caller wrote as values inside an
     /// expression (`FILTER(?p = subtexture:title)`) that the ontology has
@@ -3725,9 +3829,15 @@ impl Pan {
             evaluator = evaluator.with_cancellation_token(stop);
         }
         let mut prepared = evaluator.for_query(query);
+        // A question from outside sees the store's graph and the unnamed
+        // graph, where the graph's own description is. pand's working
+        // queries (`query`) see the store's graph alone. Measured on a copy
+        // of a store of 84 million statements, the second graph in view
+        // costs nothing on a simple count and roughly a tenth to a fifth
+        // on the heaviest questions tried.
         prepared
             .dataset_mut()
-            .set_default_graph(vec![crate::config::pan_graph()]);
+            .set_default_graph(vec![self.addr.graph(), oxigraph::model::GraphName::DefaultGraph]);
         let results = prepared
             .on_store(&self.store)
             .execute()
@@ -3757,7 +3867,7 @@ impl Pan {
             .map_err(|e| anyhow!("{e}"))?;
         prepared
             .dataset_mut()
-            .set_default_graph(vec![crate::config::pan_graph()]);
+            .set_default_graph(vec![self.addr.graph()]);
         prepared
             .on_store(&self.store)
             .execute()
@@ -3810,7 +3920,7 @@ impl Pan {
         let Some(subject) = self.subject_for(id)? else {
             return Err(anyhow!("id not found: {id}"));
         };
-        let facts = Self::facts_of(&self.store, &subject)?;
+        let facts = self.facts_of(&self.store, &subject)?;
         let Some(media_path) = facts
             .iter()
             .find(|(p, _)| p == &format!("{PAN_NS}mediaPath"))
@@ -3825,7 +3935,7 @@ impl Pan {
                 "XMP cannot be added to {id}: the stored media is not a PNG and carries no XMP"
             ));
         }
-        let (quads, descriptions) = xmp::load_fragment_statements(fragment, subject.as_str())?;
+        let (quads, descriptions) = xmp::load_fragment_statements(fragment, subject.as_str(), &self.addr)?;
 
         // The producer's dates — pan:mediaCreatedDate and
         // pan:renderRequestDate: at most one each on the image, counting what
@@ -3931,7 +4041,7 @@ impl Pan {
                 "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">{}</rdf:RDF>",
                 kept.join("\n")
             );
-            let pan_desc = xmp::build_pan_description(&self.image_packet_from(&self.store, &subject)?);
+            let pan_desc = xmp::build_pan_description(&self.image_packet_from(&self.store, &subject)?, &self.addr);
             let packet = xmp::compose_packet(Some(&carried), &pan_desc);
             let written = xmp::write_packet_into_png_bytes(&bytes, &packet)?;
             write_atomic(&abs, &written).with_context(|| format!("write media {}", abs.display()))?;
@@ -3976,7 +4086,7 @@ impl Pan {
         // packet below carries it. A rewrite that then fails leaves the date
         // moved: a reader sees one unchanged row, which is harmless.
         self.touch(subject)?;
-        let facts = Self::facts_of(&self.store, subject)?;
+        let facts = self.facts_of(&self.store, subject)?;
         let Some(media_path) = facts
             .iter()
             .find(|(p, _)| p == &format!("{PAN_NS}mediaPath"))
@@ -4001,7 +4111,7 @@ impl Pan {
                 *text = text.replace(from, to);
             }
             let pan_desc =
-                xmp::build_pan_description(&self.image_packet_from(&self.store, subject)?);
+                xmp::build_pan_description(&self.image_packet_from(&self.store, subject)?, &self.addr);
             let packet = xmp::compose_packet(existing.as_deref(), &pan_desc);
             return video::write_xmp_in_place(&abs, &packet)
                 .with_context(|| format!("write media {}", abs.display()));
@@ -4014,7 +4124,7 @@ impl Pan {
         if let (Some(text), Some((from, to))) = (existing.as_mut(), rename) {
             *text = text.replace(from, to);
         }
-        let pan_desc = xmp::build_pan_description(&self.image_packet_from(&self.store, subject)?);
+        let pan_desc = xmp::build_pan_description(&self.image_packet_from(&self.store, subject)?, &self.addr);
         let packet = xmp::compose_packet(existing.as_deref(), &pan_desc);
         let written = xmp::write_packet_into_png_bytes(&bytes, &packet)?;
         write_atomic(&abs, &written).with_context(|| format!("write media {}", abs.display()))?;
@@ -4029,7 +4139,7 @@ impl Pan {
     /// RFC3339 date with a zone is left alone and reported. Running it again
     /// changes nothing.
     pub fn retype_dates(&self) -> Result<Vec<RetypedDates>> {
-        let g = crate::config::pan_graph();
+        let g = self.addr.graph();
         let xsd_date_time = format!("{XSD_NS}dateTime");
         let mut out = Vec::new();
         for local in TYPED_DATES {
@@ -4116,7 +4226,7 @@ impl Pan {
         if from == to {
             return Err(anyhow!("the two namespaces are the same: {from}"));
         }
-        let g = crate::config::pan_graph();
+        let g = self.addr.graph();
         let mut by_subject: HashMap<NamedOrBlankNode, Vec<Quad>> = HashMap::new();
         for q in self
             .store
@@ -4209,7 +4319,7 @@ impl Pan {
     /// restamp; a scratch store holding the about-to-be-committed quads at
     /// ingest).
     fn image_packet_from(&self, store: &Store, subject: &NamedNode) -> Result<xmp::ImagePacket> {
-        let facts = Self::facts_of(store, subject)?;
+        let facts = self.facts_of(store, subject)?;
         let pan_field = |local: &str| -> Option<String> {
             facts
                 .iter()
@@ -4223,7 +4333,7 @@ impl Pan {
                 Some((&node).into()),
                 None,
                 None,
-                Some(crate::config::pan_graph().as_ref()),
+                Some(self.addr.graph().as_ref()),
             ) {
                 let q = q.context("read node")?;
                 if let Some(l) = q.predicate.as_str().strip_prefix(PAN_NS) {
@@ -4355,12 +4465,13 @@ impl Pan {
         // per value, never a Bag: a reader turns a bracket literal on this
         // predicate into the edge, and a Bag member would not be on the
         // predicate.
+        let media_ns = self.addr.media_ns();
         let mut related: Vec<String> = facts
             .iter()
             .filter(|(p, _)| p == &format!("{PAN_NS}relatedToId"))
             .flat_map(|(_, vals)| vals.iter())
-            .filter(|iri| iri.starts_with(PAN_MEDIA_NS))
-            .map(|iri| xmp::bracket_of_iri(iri))
+            .filter(|iri| iri.starts_with(&media_ns))
+            .map(|iri| self.addr.bracket(iri))
             .collect();
         related.sort();
         related.dedup();
@@ -4399,7 +4510,7 @@ impl Pan {
             subject.clone(),
             pan_iri(local),
             pan_literal(local, value),
-            crate::config::pan_graph(),
+            self.addr.graph(),
         )
     }
 }
@@ -4464,8 +4575,9 @@ mod named_graph_tests {
     }
 
     /// Every fact pand writes sits in <pan/NamedGraph/pan> (goodlux,
-    /// 2026-09-21): nothing in the default graph, and a query with no GRAPH
-    /// clause still finds it.
+    /// 2026-09-21), and a query with no GRAPH clause still finds it. The
+    /// unnamed graph holds the description of that graph and nothing else
+    /// (goodlux, 2026-11-19).
     #[test]
     fn every_fact_is_in_the_named_graph_and_plain_queries_still_see_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -4480,15 +4592,20 @@ mod named_graph_tests {
                 None,
                 Some(oxigraph::model::GraphNameRef::DefaultGraph),
             )
-            .count();
-        assert_eq!(in_default, 0, "nothing may be written to the default graph");
+            .map(|q| q.unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            in_default,
+            vec![format!("<{g}> <{RDF_TYPE}> <{PAN_NS}NamedGraph>", g = crate::config::PAN_GRAPH_IRI)],
+            "the unnamed graph holds the graph's description and nothing else"
+        );
         let total = pan.store.len().unwrap();
-        assert!(total > 0);
+        assert!(total > 1);
         let named = pan
             .store
             .quads_for_pattern(None, None, None, Some(crate::config::pan_graph().as_ref()))
             .count();
-        assert_eq!(named, total, "every quad is in the one named graph");
+        assert_eq!(named, total - 1, "every other quad is in the one named graph");
 
         let plain = format!("ASK {{ <{}> a pan:Image }}", put.iri);
         assert!(matches!(
@@ -4744,7 +4861,7 @@ mod updated_date_tests {
 
     fn fact(pan: &Pan, id: &str, local: &str) -> Option<String> {
         let subject = pan.subject_for(id).unwrap().unwrap();
-        Pan::facts_of(&pan.store, &subject)
+        pan.facts_of(&pan.store, &subject)
             .unwrap()
             .into_iter()
             .find(|(p, _)| p == &format!("{PAN_NS}{local}"))
@@ -5127,7 +5244,14 @@ GRAPH <https://repolex.ai/ontology/pan> {{
     fn case_6_an_unbound_property_or_class_returns_only_what_is_stored() {
         let (_d, pan, a, _b) = store();
         for q in [format!("SELECT ?p ?o WHERE {{ <{a}> ?p ?o }}"), "SELECT ?s ?c WHERE { ?s a ?c }".to_string()] {
-            let found = asked(&pan, &q);
+            // A question from outside also sees the unnamed graph, which
+            // holds the one statement of what the store's graph is.
+            let about_the_graph = format!("<{}> | <{P}NamedGraph>", crate::config::PAN_GRAPH_IRI);
+            let mut found = asked(&pan, &q);
+            if q.contains("?s a ?c") {
+                assert_eq!(found.iter().filter(|r| **r == about_the_graph).count(), 1, "{found:?}");
+                found.retain(|r| *r != about_the_graph);
+            }
             assert_eq!(found, stored(&pan, &q));
             assert!(!found.iter().any(|r| r.contains(SHARED_NAMES_NS)), "{found:?}");
         }

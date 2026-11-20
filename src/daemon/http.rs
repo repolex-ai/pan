@@ -25,7 +25,7 @@ use super::calllog::{CallLine, Meter};
 use super::client::CallError;
 use super::stages;
 use super::Daemon;
-use crate::{bare_id, bracket_iri, MediaState, PAN_NS};
+use crate::{bare_id, MediaState, PAN_NS};
 
 type Shared = Arc<Daemon>;
 
@@ -439,8 +439,9 @@ fn map_err(e: anyhow::Error) -> ApiError {
     }
 }
 
-fn media_iri_bracket(iri: &str) -> String {
-    bracket_iri(iri)
+/// The short form of an address, relative to the root of the store it is in.
+fn media_iri_bracket(pan: &crate::Pan, iri: &str) -> String {
+    pan.addresses().bracket(iri)
 }
 
 // ── Handlers ────────────────────────────────────────────────────────────────
@@ -707,7 +708,7 @@ async fn ingest(
     Ok((
         StatusCode::CREATED,
         Json(Delivered {
-            id: media_iri_bracket(&res.iri),
+            id: media_iri_bracket(&store.pan, &res.iri),
             iri: res.iri,
             store: store.entry.id.clone(),
             media_path: res.media_path,
@@ -801,7 +802,7 @@ async fn add_xmp(
         .map_err(map_err)?;
     tracing::info!(store = %store.entry.id, id = %id, statements = added.statements, inserted = added.inserted, "xmp added");
     Ok(Json(XmpAdded {
-        id: media_iri_bracket(&added.iri),
+        id: media_iri_bracket(&store.pan, &added.iri),
         statements: added.statements,
         inserted: added.inserted,
         descriptions: added.descriptions,
@@ -835,7 +836,7 @@ async fn redo(
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(map_err)?;
     Ok(Json(RedoResponse {
-        id: bracket_iri(&format!("{}Image/{id}", crate::PAN_MEDIA_NS)),
+        id: media_iri_bracket(&store.pan, &store.pan.addresses().instance_iri("Image", &id)),
         store: store.entry.id.clone(),
         stage: body.stage,
         files_removed: r.files_removed,
@@ -852,7 +853,7 @@ fn facts_response(store: &Arc<super::StoreHandle>, id: &str) -> Result<FactsResp
         .map(|n| n.into_string())
         .unwrap_or_default();
     Ok(FactsResponse {
-        id: media_iri_bracket(&iri),
+        id: media_iri_bracket(&store.pan, &iri),
         store: store.entry.id.clone(),
         facts: facts.into_iter().collect(),
     })
@@ -1223,7 +1224,7 @@ async fn get_facts(
         .map(|n| n.into_string())
         .unwrap_or_default();
     Ok(Json(FactsResponse {
-        id: media_iri_bracket(&iri),
+        id: media_iri_bracket(&store.pan, &iri),
         store: store.entry.id.clone(),
         facts: facts.into_iter().collect(),
     }))
@@ -1306,7 +1307,7 @@ async fn get_state(
         stages_out.insert(stage.to_string(), status);
     }
     Ok(Json(StateResponse {
-        id: media_iri_bracket(&st.iri),
+        id: media_iri_bracket(&store.pan, &st.iri),
         iri: st.iri,
         store: store.entry.id.clone(),
         media_type: st.media_type,
@@ -1347,7 +1348,7 @@ async fn store_images_changed(
         images: rows
             .into_iter()
             .map(|r| ChangedImageOut {
-                id: media_iri_bracket(&r.iri),
+                id: media_iri_bracket(&store.pan, &r.iri),
                 updated_date: r.updated_date,
                 rating: r.rating,
                 is_picked: r.is_picked,
@@ -1648,7 +1649,7 @@ async fn search(
                 .map(|n| n.into_string())
                 .unwrap_or(h.id.clone());
             out.push(Hit {
-                id: media_iri_bracket(&iri),
+                id: media_iri_bracket(&s.pan, &iri),
                 score: h.score,
             });
         }
@@ -1733,8 +1734,8 @@ async fn similar_faces(
                 continue;
             };
             out.push(FaceHit {
-                face: media_iri_bracket(&face),
-                image: media_iri_bracket(&img),
+                face: media_iri_bracket(&s.pan, &face),
+                image: media_iri_bracket(&s.pan, &img),
                 score: h.score,
             });
         }
@@ -1750,8 +1751,8 @@ async fn similar_faces(
         )
     })?;
     Ok(Json(SimilarFacesResponse {
-        face: media_iri_bracket(&face_iri),
-        image: media_iri_bracket(&image_iri),
+        face: media_iri_bracket(&store.pan, &face_iri),
+        image: media_iri_bracket(&store.pan, &image_iri),
         store: store.entry.id.clone(),
         index,
         hits,
@@ -1767,7 +1768,7 @@ fn imageset_out(
 ) -> ImageSetResponse {
     ImageSetResponse {
         class: p.class.clone(),
-        id: bracket_iri(&p.iri),
+        id: media_iri_bracket(&store.pan, &p.iri),
         iri: p.iri,
         store: store.entry.id.clone(),
         title: p.title,
@@ -1889,7 +1890,7 @@ async fn store_embeddings(
                     // A typed row, not a json! value: the floats are written
                     // as f32 (nine digits), not widened to f64 (seventeen).
                     let row = Row {
-                        id: media_iri_bracket(&iri),
+                        id: media_iri_bracket(&s.pan, &iri),
                         vector,
                     };
                     if serde_json::to_writer(&mut chunk, &row).is_err() {
@@ -2156,7 +2157,7 @@ fn mediaset_response(
         .mediaset_members(kind, id)
         .map_err(map_err)?
         .iter()
-        .map(|iri| bracket_iri(iri))
+        .map(|iri| media_iri_bracket(&store.pan, iri))
         .collect();
     Ok(imageset_out(store, p, Some(media)))
 }
@@ -2195,7 +2196,7 @@ async fn delete_mediaset(
     Ok(Json(ImageSetDeleted {
         id: format!("<pan/{}/{id}>", kind.class),
         store: store.entry.id.clone(),
-        unlinked: unlinked.iter().map(|iri| bracket_iri(iri)).collect(),
+        unlinked: unlinked.iter().map(|iri| media_iri_bracket(&store.pan, iri)).collect(),
     }))
 }
 

@@ -50,7 +50,7 @@ impl Facts {
         self
     }
 
-    /// Resolve every predicate and emit quads into the DEFAULT graph.
+    /// Resolve every predicate and emit quads into the store's named graph.
     ///
     /// LOUD: any unresolvable predicate (unknown prefix, invalid IRI) fails the
     /// whole call — nothing is partially written by this fn (the caller inserts
@@ -60,6 +60,7 @@ impl Facts {
         subject: &NamedNode,
         prefixes: &HashMap<String, String>,
         default_prefix: &str,
+        addr: &crate::Addresses,
     ) -> Result<Vec<Quad>> {
         let mut out = Vec::new();
         for (pred, values) in self.map {
@@ -70,7 +71,7 @@ impl Facts {
                     subject.clone(),
                     p.clone(),
                     Literal::new_simple_literal(&v),
-                    crate::config::pan_graph(),
+                    addr.graph(),
                 ));
             }
         }
@@ -150,7 +151,7 @@ mod tests {
         // vanished fact.
         let facts = Facts::new().with("copai:sceneMood", "calm");
         let subj = NamedNode::new("https://repolex.ai/pan/Image/abc123xy").unwrap();
-        let err = facts.into_quads(&subj, &prefixes(), "pan").unwrap_err();
+        let err = facts.into_quads(&subj, &prefixes(), "pan", &crate::Addresses::unscoped()).unwrap_err();
         assert!(
             err.to_string().contains("unknown prefix 'copai'"),
             "got: {err}"
@@ -163,7 +164,7 @@ mod tests {
         facts.insert("dc:subject", "wolves");
         facts.insert("dc:subject", "forest");
         let subj = NamedNode::new("https://repolex.ai/pan/Image/abc123xy").unwrap();
-        let quads = facts.into_quads(&subj, &prefixes(), "pan").unwrap();
+        let quads = facts.into_quads(&subj, &prefixes(), "pan", &crate::Addresses::unscoped()).unwrap();
         assert_eq!(quads.len(), 2);
     }
 }

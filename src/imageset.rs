@@ -27,7 +27,8 @@ use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
 
-use crate::config::{PAN_MEDIA_NS, PAN_NS};
+use crate::address::Addresses;
+use crate::config::PAN_NS;
 use crate::{
     bare_id, enrich, gen_pan_id, now_local, pan_iri, validate_pan_id, write_atomic, Pan, PanLayout,
 };
@@ -66,8 +67,9 @@ pub fn set_kind_of_class(class: &str) -> Option<&'static SetKind> {
 }
 
 /// The kind a `<pan/Class/id>` IRI names, with the bare id, if it is a set.
-pub fn set_kind_of_iri(iri: &str) -> Option<(&'static SetKind, String)> {
-    let tail = iri.strip_prefix(PAN_MEDIA_NS)?;
+pub fn set_kind_of_iri(addr: &Addresses, iri: &str) -> Option<(&'static SetKind, String)> {
+    let media_ns = addr.media_ns();
+    let tail = iri.strip_prefix(media_ns.as_str())?;
     for kind in SET_KINDS {
         if let Some(id) = tail.strip_prefix(&format!("{}/", kind.class)) {
             return Some((kind, id.to_string()));
@@ -110,45 +112,45 @@ impl MediaSet {
     }
 }
 
-pub fn mediaset_iri(kind: &SetKind, id: &str) -> Result<NamedNode> {
+pub fn mediaset_iri(addr: &Addresses, kind: &SetKind, id: &str) -> Result<NamedNode> {
     validate_pan_id(id)?;
-    NamedNode::new(format!("{PAN_MEDIA_NS}{}/{id}", kind.class))
+    NamedNode::new(addr.instance_iri(kind.class, id))
         .map_err(|e| anyhow!("{} IRI: {e}", kind.noun))
 }
 
-pub fn imageset_iri(id: &str) -> Result<NamedNode> {
-    mediaset_iri(&IMAGESET, id)
+pub fn imageset_iri(addr: &Addresses, id: &str) -> Result<NamedNode> {
+    mediaset_iri(addr, &IMAGESET, id)
 }
 
 /// The set's file, `<Class>/<id>.nq`: the set's own quads and nothing
 /// else — type, identity, creation time, and the description when it has one.
 /// The same quads the graph holds, serialized.
-pub fn build_mediaset_file(p: &MediaSet) -> Result<String> {
-    enrich::quads_to_nquads(&mediaset_quads(p)?)
+pub fn build_mediaset_file(addr: &Addresses, p: &MediaSet) -> Result<String> {
+    enrich::quads_to_nquads(&mediaset_quads(addr, p)?)
 }
 
-pub fn build_imageset_file(p: &MediaSet) -> Result<String> {
-    build_mediaset_file(p)
+pub fn build_imageset_file(addr: &Addresses, p: &MediaSet) -> Result<String> {
+    build_mediaset_file(addr, p)
 }
 
 /// The facts of a set as quads: type, identity, creation time, description —
 /// spelled pan: in the graph exactly as in the file (goodlux, 2026-09-17).
-fn mediaset_quads(p: &MediaSet) -> Result<Vec<Quad>> {
+fn mediaset_quads(addr: &Addresses, p: &MediaSet) -> Result<Vec<Quad>> {
     let kind = p.kind()?;
-    let node = mediaset_iri(kind, &p.id)?;
+    let node = mediaset_iri(addr, kind, &p.id)?;
     let mut quads = vec![
         Quad::new(
             node.clone(),
             crate::rdf_type(),
             pan_iri(kind.class),
-            crate::config::pan_graph(),
+            addr.graph(),
         ),
-        enrich::self_id_quad(&node)?,
+        enrich::self_id_quad(addr, &node)?,
         Quad::new(
             node.clone(),
             pan_iri("createdDate"),
             crate::date_literal(&p.created_date),
-            crate::config::pan_graph(),
+            addr.graph(),
         ),
     ];
     if let Some(u) = &p.updated_date {
@@ -156,7 +158,7 @@ fn mediaset_quads(p: &MediaSet) -> Result<Vec<Quad>> {
             node.clone(),
             pan_iri("updatedDate"),
             crate::date_literal(u),
-            crate::config::pan_graph(),
+            addr.graph(),
         ));
     }
     if let Some(t) = &p.title {
@@ -164,7 +166,7 @@ fn mediaset_quads(p: &MediaSet) -> Result<Vec<Quad>> {
             node.clone(),
             pan_iri("title"),
             Literal::new_simple_literal(t),
-            crate::config::pan_graph(),
+            addr.graph(),
         ));
     }
     if let Some(d) = &p.description {
@@ -172,7 +174,7 @@ fn mediaset_quads(p: &MediaSet) -> Result<Vec<Quad>> {
             node,
             pan_iri("description"),
             Literal::new_simple_literal(d),
-            crate::config::pan_graph(),
+            addr.graph(),
         ));
     }
     Ok(quads)
@@ -182,13 +184,13 @@ fn mediaset_quads(p: &MediaSet) -> Result<Vec<Quad>> {
 /// one node, typed with the kind's class, whose `pan:id` is the node itself
 /// at `<pan/<Class>/id>`, with a `pan:createdDate`, every line in Pan's
 /// graph. A file that says less, or more, is an error, never a half-set.
-pub fn read_mediaset_file(kind: &SetKind, text: &str) -> Result<MediaSet> {
+pub fn read_mediaset_file(addr: &Addresses, kind: &SetKind, text: &str) -> Result<MediaSet> {
     let noun = kind.noun;
     let quads: Vec<Quad> = oxigraph::io::RdfParser::from_format(oxigraph::io::RdfFormat::NQuads)
         .for_reader(text.as_bytes())
         .collect::<std::result::Result<_, _>>()
         .with_context(|| format!("parse {noun} file"))?;
-    let graph = crate::config::pan_graph();
+    let graph = addr.graph();
     if let Some(q) = quads.iter().find(|q| q.graph_name != graph) {
         return Err(anyhow!(
             "{noun} file has a line outside <pan/NamedGraph/pan>: {q}"
@@ -206,7 +208,7 @@ pub fn read_mediaset_file(kind: &SetKind, text: &str) -> Result<MediaSet> {
     };
     let id = node
         .as_str()
-        .strip_prefix(&format!("{PAN_MEDIA_NS}{}/", kind.class))
+        .strip_prefix(&format!("{}{}/", addr.media_ns(), kind.class))
         .filter(|_| node == target)
         .ok_or_else(|| anyhow!("{noun} pan:id is not <pan/{}/id>: {node}", kind.class))?
         .to_string();
@@ -258,8 +260,8 @@ pub fn read_mediaset_file(kind: &SetKind, text: &str) -> Result<MediaSet> {
     })
 }
 
-pub fn read_imageset_file(text: &str) -> Result<MediaSet> {
-    read_mediaset_file(&IMAGESET, text)
+pub fn read_imageset_file(addr: &Addresses, text: &str) -> Result<MediaSet> {
+    read_mediaset_file(addr, &IMAGESET, text)
 }
 
 impl Pan {
@@ -283,14 +285,14 @@ impl Pan {
         if validate_pan_id(id).is_err() {
             return Ok(None);
         }
-        let node = mediaset_iri(kind, id)?;
+        let node = mediaset_iri(&self.addr, kind, id)?;
         let exists = self
             .store
             .quads_for_pattern(
                 Some((&node).into()),
                 Some(crate::rdf_type().as_ref()),
                 Some(pan_iri(kind.class).as_ref().into()),
-                Some(crate::config::pan_graph().as_ref()),
+                Some(self.addr.graph().as_ref()),
             )
             .next()
             .is_some();
@@ -308,14 +310,14 @@ impl Pan {
     /// Put the set's node in the graph exactly as `p` says: every statement
     /// the node had is removed first, so the file always wins.
     fn write_mediaset_node(&self, p: &MediaSet) -> Result<()> {
-        let node = mediaset_iri(p.kind()?, &p.id)?;
+        let node = mediaset_iri(&self.addr, p.kind()?, &p.id)?;
         let old: Vec<Quad> = self
             .store
             .quads_for_pattern(
                 Some((&node).into()),
                 None,
                 None,
-                Some(crate::config::pan_graph().as_ref()),
+                Some(self.addr.graph().as_ref()),
             )
             .collect::<std::result::Result<_, _>>()
             .context("read set node")?;
@@ -326,7 +328,7 @@ impl Pan {
         for q in &old {
             t.remove(q.as_ref());
         }
-        for q in mediaset_quads(p)? {
+        for q in mediaset_quads(&self.addr, p)? {
             t.insert(q.as_ref());
         }
         t.commit().context("commit set")?;
@@ -396,7 +398,7 @@ impl Pan {
         let created_date = now_local();
         let p = MediaSet {
             class: kind.class.to_string(),
-            iri: mediaset_iri(kind, id)?.into_string(),
+            iri: mediaset_iri(&self.addr, kind, id)?.into_string(),
             id: id.to_string(),
             title: None,
             description,
@@ -406,7 +408,7 @@ impl Pan {
         let path = self.mediaset_file(kind, &p.id);
         let root = self.mediasets_root(kind);
         fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
-        write_atomic(&path, build_mediaset_file(&p)?.as_bytes())?;
+        write_atomic(&path, build_mediaset_file(&self.addr, &p)?.as_bytes())?;
         if let Err(e) = self.write_mediaset_node(&p) {
             let _ = fs::remove_file(&path);
             return Err(e);
@@ -422,14 +424,14 @@ impl Pan {
     /// their edge; this exists so a file that failed to land does not leave
     /// the set it named behind.
     pub(crate) fn mediaset_unmake(&self, kind: &SetKind, id: &str) -> Result<()> {
-        let node = mediaset_iri(kind, id)?;
+        let node = mediaset_iri(&self.addr, kind, id)?;
         let old: Vec<Quad> = self
             .store
             .quads_for_pattern(
                 Some((&node).into()),
                 None,
                 None,
-                Some(crate::config::pan_graph().as_ref()),
+                Some(self.addr.graph().as_ref()),
             )
             .collect::<std::result::Result<_, _>>()
             .context("read set node")?;
@@ -459,7 +461,7 @@ impl Pan {
             None,
             Some(crate::rdf_type().as_ref()),
             Some(pan_iri(kind.class).as_ref().into()),
-            Some(crate::config::pan_graph().as_ref()),
+            Some(self.addr.graph().as_ref()),
         ) {
             let q = q.with_context(|| format!("list {}s", kind.noun))?;
             let oxigraph::model::NamedOrBlankNode::NamedNode(node) = &q.subject else {
@@ -535,7 +537,7 @@ impl Pan {
         p.updated_date = Some(now_local());
         let path = self.mediaset_file(kind, &p.id);
         let before = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        write_atomic(&path, build_mediaset_file(&p)?.as_bytes())?;
+        write_atomic(&path, build_mediaset_file(&self.addr, &p)?.as_bytes())?;
         if let Err(e) = self.write_mediaset_node(&p) {
             let _ = write_atomic(&path, &before);
             return Err(e);
@@ -560,7 +562,7 @@ impl Pan {
             Some(node.into()),
             None,
             None,
-            Some(crate::config::pan_graph().as_ref()),
+            Some(self.addr.graph().as_ref()),
         ) {
             let q = q.with_context(|| format!("read {}", kind.noun))?;
             let value = match &q.object {
@@ -599,7 +601,7 @@ impl Pan {
             None,
             Some(pan_iri("relatedToId").as_ref()),
             Some((&node).into()),
-            Some(crate::config::pan_graph().as_ref()),
+            Some(self.addr.graph().as_ref()),
         ) {
             let q = q.context("read members")?;
             if let oxigraph::model::NamedOrBlankNode::NamedNode(s) = &q.subject {
@@ -660,7 +662,7 @@ impl Pan {
             media,
             pan_iri("relatedToId"),
             set,
-            crate::config::pan_graph(),
+            self.addr.graph(),
         ))
     }
 
@@ -674,7 +676,7 @@ impl Pan {
                     media.clone(),
                     crate::rdf_type(),
                     pan_iri(kind.member),
-                    crate::config::pan_graph(),
+                    self.addr.graph(),
                 )
                 .as_ref(),
             )
@@ -688,7 +690,7 @@ impl Pan {
                 Some(media.into()),
                 Some(crate::rdf_type().as_ref()),
                 None,
-                Some(crate::config::pan_graph().as_ref()),
+                Some(self.addr.graph().as_ref()),
             )
             .filter_map(|q| q.ok())
             .find_map(|q| match q.object {
@@ -725,7 +727,7 @@ impl Pan {
             media,
             pan_iri("relatedToId"),
             set,
-            crate::config::pan_graph(),
+            self.addr.graph(),
         );
         if !self
             .store
@@ -808,7 +810,7 @@ impl Pan {
             for path in entries {
                 let text = fs::read_to_string(&path)
                     .with_context(|| format!("read {}", path.display()))?;
-                let p = read_mediaset_file(kind, &text)
+                let p = read_mediaset_file(&self.addr, kind, &text)
                     .with_context(|| format!("{} file {}", kind.noun, path.display()))?;
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 if stem != p.id {
@@ -848,6 +850,7 @@ impl PanLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::PAN_MEDIA_NS;
 
     fn sample() -> MediaSet {
         MediaSet {
@@ -864,7 +867,7 @@ mod tests {
     #[test]
     fn a_set_file_round_trips_its_facts_and_nothing_else() {
         let p = sample();
-        let text = build_imageset_file(&p).unwrap();
+        let text = build_imageset_file(&crate::Addresses::unscoped(), &p).unwrap();
         let node = format!("<{}>", p.iri);
         let graph = format!("<{}> .", crate::config::PAN_GRAPH_IRI);
         assert_eq!(
@@ -899,7 +902,7 @@ mod tests {
         );
         assert!(!text.contains("git-lex"), "the file carries pan: only");
         assert!(!text.contains("relatedToId"), "no member list on a set");
-        assert_eq!(read_imageset_file(&text).unwrap(), p);
+        assert_eq!(read_imageset_file(&crate::Addresses::unscoped(), &text).unwrap(), p);
     }
 
     #[test]
@@ -907,17 +910,17 @@ mod tests {
         let mut p = sample();
         p.class = "VideoSet".into();
         p.iri = format!("{PAN_MEDIA_NS}VideoSet/abcd2345");
-        let text = build_mediaset_file(&p).unwrap();
+        let text = build_mediaset_file(&crate::Addresses::unscoped(), &p).unwrap();
         assert!(text.contains(&format!("<{PAN_NS}VideoSet>")), "{text}");
-        assert_eq!(read_mediaset_file(&VIDEOSET, &text).unwrap(), p);
+        assert_eq!(read_mediaset_file(&crate::Addresses::unscoped(), &VIDEOSET, &text).unwrap(), p);
         // The kinds do not read each other's files.
-        let err = read_mediaset_file(&IMAGESET, &text).unwrap_err().to_string();
+        let err = read_mediaset_file(&crate::Addresses::unscoped(), &IMAGESET, &text).unwrap_err().to_string();
         assert!(err.contains("not <pan/ImageSet/id>"), "{err}");
         assert_eq!(
-            set_kind_of_iri(&p.iri).map(|(k, id)| (k.class, id)),
+            set_kind_of_iri(&crate::Addresses::unscoped(), &p.iri).map(|(k, id)| (k.class, id)),
             Some(("VideoSet", "abcd2345".to_string()))
         );
-        assert_eq!(set_kind_of_iri(&format!("{PAN_MEDIA_NS}Image/abcd2345")), None);
+        assert_eq!(set_kind_of_iri(&crate::Addresses::unscoped(), &format!("{PAN_MEDIA_NS}Image/abcd2345")), None);
     }
 
     #[test]
@@ -925,23 +928,23 @@ mod tests {
         let g = crate::config::PAN_GRAPH_IRI;
         let set = format!("<{PAN_MEDIA_NS}ImageSet/abcd2345>");
         let no_id = format!("{set} <{PAN_NS}description> \"x\" <{g}> .\n");
-        let err = read_imageset_file(&no_id).unwrap_err().to_string();
+        let err = read_imageset_file(&crate::Addresses::unscoped(), &no_id).unwrap_err().to_string();
         assert!(err.contains("pan:id"), "{err}");
 
         let image = format!("<{PAN_MEDIA_NS}Image/abcd2345>");
         let wrong_class = format!(
             "{image} <{PAN_NS}id> {image} <{g}> .\n{image} <{PAN_NS}createdDate> \"2026-09-16T12:00:00-07:00\" <{g}> .\n"
         );
-        let err = read_imageset_file(&wrong_class).unwrap_err().to_string();
+        let err = read_imageset_file(&crate::Addresses::unscoped(), &wrong_class).unwrap_err().to_string();
         assert!(err.contains("not <pan/ImageSet/id>"), "{err}");
 
-        let good = build_imageset_file(&sample()).unwrap();
+        let good = build_imageset_file(&crate::Addresses::unscoped(), &sample()).unwrap();
         let extra = format!("{good}{set} <{PAN_NS}rating> \"5\" <{g}> .\n");
-        let err = read_imageset_file(&extra).unwrap_err().to_string();
+        let err = read_imageset_file(&crate::Addresses::unscoped(), &extra).unwrap_err().to_string();
         assert!(err.contains("does not carry"), "{err}");
 
         let outside = good.replace(&format!(" <{g}> ."), " .");
-        let err = read_imageset_file(&outside).unwrap_err().to_string();
+        let err = read_imageset_file(&crate::Addresses::unscoped(), &outside).unwrap_err().to_string();
         assert!(err.contains("outside"), "{err}");
     }
 }

@@ -22,14 +22,25 @@ pub const PAN_NS: &str = "https://repolex.ai/ontology/pan/";
 /// `Image` = `pan:Image` from ontology/pan.ttl. A SEPARATE constant from
 /// `PAN_NS` (vocabulary) — different lifecycles. The IRI is stable identity;
 /// a future resolver (Syrinx) can dereference it (Cool URIs).
+///
+/// This is the shape of a store with no squad and user, whose root is
+/// `https://repolex.ai/` (goodlux, 2026-11-19). A store that has them
+/// carries them in every address, so no code that reads or writes a store
+/// uses this constant: it asks the store's [`crate::Addresses`]. It stays
+/// for tests and as the fixed point `Addresses` is checked against.
 pub const PAN_MEDIA_NS: &str = "https://repolex.ai/pan/";
 
-/// The one named graph every fact pand writes goes into, the same IRI in
-/// every store: `<pan/NamedGraph/pan>`, an instance of pan:NamedGraph
-/// (goodlux, 2026-09-21). Record files carry it in their fourth column.
+/// The one named graph every fact pand writes goes into,
+/// `<pan/NamedGraph/pan>`, an instance of pan:NamedGraph (goodlux,
+/// 2026-09-21), as a store with no squad and user names it. Record files
+/// carry the graph name in their fourth column. The name is built on the
+/// store's root like every other address (goodlux, 2026-11-19): code asks
+/// the store's [`crate::Addresses`] for it, and this constant stays for
+/// tests only.
 pub const PAN_GRAPH_IRI: &str = "https://repolex.ai/pan/NamedGraph/pan";
 
-/// [`PAN_GRAPH_IRI`] as the graph name a quad is built with.
+/// [`PAN_GRAPH_IRI`] as the graph name a quad is built with. For tests; a
+/// store's own graph is `Addresses::graph`.
 pub fn pan_graph() -> oxigraph::model::GraphName {
     oxigraph::model::GraphName::NamedNode(oxigraph::model::NamedNode::new_unchecked(PAN_GRAPH_IRI))
 }

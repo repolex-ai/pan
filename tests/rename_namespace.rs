@@ -98,7 +98,7 @@ fn old_namespace_moves_to_the_new_one_in_graph_and_file() {
         "the old namespace is gone from the XMP"
     );
     assert!(packet.contains(&format!("xmlns:copia=\"{NEW}\"")));
-    let quads = pan::xmp::load_packet_statements(&packet, &old.iri).unwrap();
+    let quads = pan::xmp::load_packet_statements(&packet, &old.iri, &pan::Addresses::unscoped()).unwrap();
     assert!(quads
         .iter()
         .any(|q| q.predicate.as_str() == format!("{NEW}seed")));

@@ -102,20 +102,6 @@ pub struct ImagePacket {
     pub enrichment: Vec<(String, Vec<crate::enrich::EnrichmentRef>)>,
 }
 
-/// git-lex's angle-bracket form of one of Pan's IRIs: `<pan/Image/abc>` for
-/// `https://repolex.ai/pan/Image/abc`. The kit namespace base is dropped and
-/// the `pan/Class/id` tail is kept — exactly what a soul writes in
-/// frontmatter, and what `iri_from_bracket` turns back into the IRI.
-pub fn bracket_of_iri(iri: &str) -> String {
-    match iri.strip_prefix(crate::config::PAN_MEDIA_NS) {
-        Some(tail) => format!("<pan/{tail}>"),
-        None => match iri.strip_prefix("https://repolex.ai/") {
-            Some(tail) => format!("<{tail}>"),
-            None => iri.to_string(),
-        },
-    }
-}
-
 /// Serialize one enrichment reference bag as a flat property of the media object.
 fn serialize_enrichment(
     local: &str,
@@ -161,8 +147,8 @@ fn serialize_enrichment(
 /// Author a COMPLETE XMP packet from scratch — Pan is the authority for its
 /// own media's metadata. Self-contained `<?xpacket?>`-wrapped, and readable
 /// back through [`parse_packet`].
-pub fn build_packet(p: &ImagePacket) -> String {
-    compose_packet(None, &build_pan_description(p))
+pub fn build_packet(p: &ImagePacket, addr: &crate::Addresses) -> String {
+    compose_packet(None, &build_pan_description(p, addr))
 }
 
 /// Pan's own root Description: identity, size, caption, thumbnail and
@@ -182,14 +168,15 @@ pub fn build_packet(p: &ImagePacket) -> String {
 ///
 /// Every identity in the file is written in git-lex's angle-bracket form,
 /// `<pan/Image/id>` — the same text a soul writes in frontmatter — never the
-/// expanded IRI (goodlux, 2026-09-05).
-pub fn build_pan_description(p: &ImagePacket) -> String {
+/// expanded IRI (goodlux, 2026-09-05). The form is relative to the store's
+/// root (`addr`), so the text is the same whatever root the store has.
+pub fn build_pan_description(p: &ImagePacket, addr: &crate::Addresses) -> String {
     let mut out = String::with_capacity(1024);
     out.push_str("    <rdf:Description rdf:about=\"\"");
     out.push_str(&format!(" xmlns:pan=\"{PAN_NS}\">\n"));
     out.push_str(&format!(
         "      <pan:id>{}</pan:id>\n",
-        xml_escape(&bracket_of_iri(&p.iri))
+        xml_escape(&addr.bracket(&p.iri))
     ));
     out.push_str(&format!(
         "      <pan:createdDate>{}</pan:createdDate>\n",
@@ -364,7 +351,11 @@ pub fn compose_packet(existing: Option<&str>, pan_description: &str) -> String {
 /// the file (same rule Rob set for the copia block: reject malformed, never
 /// repair, never store what the graph cannot say). No `<rdf:RDF>` at all is
 /// also an error: an XMP chunk with no RDF is not XMP.
-pub fn load_packet_statements(packet: &str, media_iri: &str) -> Result<Vec<oxigraph::model::Quad>> {
+pub fn load_packet_statements(
+    packet: &str,
+    media_iri: &str,
+    addr: &crate::Addresses,
+) -> Result<Vec<oxigraph::model::Quad>> {
     let all = parse_producer_quads(packet, media_iri)?;
     // Pan's own Description is already out. What is left out here is only
     // what must never travel between stores: pan: vocabulary (a previous
@@ -377,7 +368,7 @@ pub fn load_packet_statements(packet: &str, media_iri: &str) -> Result<Vec<oxigr
         .into_iter()
         .filter(|q| producer_predicate_allowed(q.predicate.as_str()))
         .collect();
-    Ok(finish_producer_quads(kept))
+    Ok(finish_producer_quads(kept, addr))
 }
 
 /// Statements a producer adds to an image that is ALREADY stored: the same
@@ -390,6 +381,7 @@ pub fn load_packet_statements(packet: &str, media_iri: &str) -> Result<Vec<oxigr
 pub fn load_fragment_statements(
     fragment: &str,
     media_iri: &str,
+    addr: &crate::Addresses,
 ) -> Result<(Vec<oxigraph::model::Quad>, Vec<String>)> {
     let packet = if find_rdf_open(fragment).is_some() {
         fragment.to_string()
@@ -429,7 +421,7 @@ pub fn load_fragment_statements(
     if all.is_empty() {
         return Err(anyhow!("XMP to add says nothing: no statement in it; nothing was added"));
     }
-    Ok((finish_producer_quads(all), descriptions))
+    Ok((finish_producer_quads(all, addr), descriptions))
 }
 
 /// Every statement in a packet's producer Descriptions (Pan's own left out),
@@ -502,8 +494,13 @@ fn producer_predicate_allowed(p: &str) -> bool {
 /// so the join is an edge, not a string. The file keeps the text. Applies
 /// to pan:relatedToId (the ruled field) and to git-lex:relatedToId (the
 /// universal one) alike. A parsed packet has no graph of its own: what a
-/// producer says lands in Pan's one named graph with everything else.
-fn finish_producer_quads(quads: Vec<oxigraph::model::Quad>) -> Vec<oxigraph::model::Quad> {
+/// producer says lands in Pan's one named graph with everything else. A
+/// reference resolves against the store's root: `<copia/Moment/x>` is the
+/// Moment of the soul the store belongs to.
+fn finish_producer_quads(
+    quads: Vec<oxigraph::model::Quad>,
+    addr: &crate::Addresses,
+) -> Vec<oxigraph::model::Quad> {
     let pan_related_to = format!("{PAN_NS}relatedToId");
     let git_lex_related_to = format!("{}relatedToId", crate::config::GIT_LEX_NS);
     quads
@@ -536,7 +533,7 @@ fn finish_producer_quads(quads: Vec<oxigraph::model::Quad>) -> Vec<oxigraph::mod
             let Term::Literal(lit) = &q.object else {
                 return q;
             };
-            match crate::iri_from_bracket(lit.value())
+            match addr.iri_from_bracket(lit.value())
                 .and_then(|iri| oxigraph::model::NamedNode::new(iri).ok())
             {
                 Some(node) => oxigraph::model::Quad::new(
@@ -548,8 +545,22 @@ fn finish_producer_quads(quads: Vec<oxigraph::model::Quad>) -> Vec<oxigraph::mod
                 None => q,
             }
         })
+        // A producer that still writes full addresses in the shape with no
+        // squad and user is naming this store's things; they are stored in
+        // the store's own shape, never beside it in another.
         .map(|q| {
-            oxigraph::model::Quad::new(q.subject, q.predicate, q.object, crate::config::pan_graph())
+            let own = |n: &oxigraph::model::NamedNode| {
+                oxigraph::model::NamedNode::new(addr.own_form(n.as_str())).unwrap_or_else(|_| n.clone())
+            };
+            let subject = match &q.subject {
+                oxigraph::model::NamedOrBlankNode::NamedNode(n) => own(n).into(),
+                other => other.clone(),
+            };
+            let object = match &q.object {
+                Term::NamedNode(n) => own(n).into(),
+                other => other.clone(),
+            };
+            oxigraph::model::Quad::new(subject, q.predicate, object, addr.graph())
         })
         .collect()
 }
@@ -1061,7 +1072,7 @@ pub(crate) mod tests {
             created_date: created.into(),
             fields: vec![("mediaPath".into(), FieldValue::Scalar(media.into()))],
             ..Default::default()
-        })
+        }, &crate::Addresses::unscoped())
     }
 
     /// Encode a tiny RGB PNG for tests.
@@ -1135,7 +1146,7 @@ pub(crate) mod tests {
         );
         let arrived = producer_packet(&copia_block);
         let quads =
-            load_packet_statements(&arrived, "https://repolex.ai/pan/Image/abc123xy").unwrap();
+            load_packet_statements(&arrived, "https://repolex.ai/pan/Image/abc123xy", &crate::Addresses::unscoped()).unwrap();
         assert!(quads.len() >= 5);
         assert!(
             quads.iter().any(|q| q.predicate.as_str() == "https://repolex.ai/ontology/git-lex/createdDate"),
@@ -1166,7 +1177,7 @@ pub(crate) mod tests {
                 produced_date: "2026-09-04T00:00:00-07:00".into(),
             }),
             ..Default::default()
-        });
+        }, &crate::Addresses::unscoped());
         let packet = compose_packet(Some(&arrived), &pan_desc);
         assert!(
             packet.contains(&copia_block),
@@ -1210,7 +1221,7 @@ pub(crate) mod tests {
 
         // Reading the rewritten packet back skips Pan's own block: a previous
         // store's identity is not a fact about the next store's object.
-        let back = load_packet_statements(&again, "https://repolex.ai/pan/Image/next").unwrap();
+        let back = load_packet_statements(&again, "https://repolex.ai/pan/Image/next", &crate::Addresses::unscoped()).unwrap();
         assert!(
             back.iter()
                 .all(|q| !q.predicate.as_str().starts_with(PAN_NS)),
@@ -1235,7 +1246,7 @@ pub(crate) mod tests {
              </rdf:Description>",
         );
         let image = "https://repolex.ai/pan/Image/pgtby2ft";
-        let quads = load_packet_statements(&arrived, image).unwrap();
+        let quads = load_packet_statements(&arrived, image, &crate::Addresses::unscoped()).unwrap();
         let edge = quads
             .iter()
             .find(|q| q.predicate.as_str() == "https://repolex.ai/ontology/pan/relatedToId")
@@ -1263,7 +1274,7 @@ pub(crate) mod tests {
              </rdf:Description>",
         );
         let image = "https://repolex.ai/pan/Image/pgtby2ft";
-        let quads = load_packet_statements(&arrived, image).unwrap();
+        let quads = load_packet_statements(&arrived, image, &crate::Addresses::unscoped()).unwrap();
         let edge = quads
             .iter()
             .find(|q| q.predicate.as_str() == "https://repolex.ai/ontology/git-lex/relatedToId")
@@ -1279,21 +1290,21 @@ pub(crate) mod tests {
             "the bracket form is resolved to the IRI: an edge, not a string"
         );
         // Something that only looks like a reference stays what it was.
-        assert_eq!(crate::iri_from_bracket("<not a ref>"), None);
-        assert_eq!(crate::iri_from_bracket("<copia/Moment>"), None);
-        assert_eq!(crate::iri_from_bracket("copia/Moment/x"), None);
+        assert_eq!(crate::Addresses::unscoped().iri_from_bracket("<not a ref>"), None);
+        assert_eq!(crate::Addresses::unscoped().iri_from_bracket("<copia/Moment>"), None);
+        assert_eq!(crate::Addresses::unscoped().iri_from_bracket("copia/Moment/x"), None);
     }
 
     #[test]
     fn malformed_packet_is_rejected() {
         let iri = "https://repolex.ai/pan/Image/x";
         assert!(
-            load_packet_statements(&producer_packet("<rdf:Description><unclosed>"), iri).is_err()
+            load_packet_statements(&producer_packet("<rdf:Description><unclosed>"), iri, &crate::Addresses::unscoped()).is_err()
         );
-        assert!(load_packet_statements("not xml at all", iri).is_err());
-        assert!(load_packet_statements("", iri).is_err());
+        assert!(load_packet_statements("not xml at all", iri, &crate::Addresses::unscoped()).is_err());
+        assert!(load_packet_statements("", iri, &crate::Addresses::unscoped()).is_err());
         // Well-formed but empty RDF is not an error: nothing to say is allowed.
-        assert!(load_packet_statements(&producer_packet(""), iri)
+        assert!(load_packet_statements(&producer_packet(""), iri, &crate::Addresses::unscoped())
             .unwrap()
             .is_empty());
     }
@@ -1466,7 +1477,7 @@ mod flat_block_tests {
                 }],
             )],
         };
-        let desc = build_pan_description(&p);
+        let desc = build_pan_description(&p, &crate::Addresses::unscoped());
         assert!(!desc.contains("<pan:image"), "no wrapper struct: {desc}");
         assert!(
             desc.contains("<pan:id>&lt;pan/Image/altocnif&gt;</pan:id>"),
@@ -1480,7 +1491,7 @@ mod flat_block_tests {
             desc.contains("<pan:id>&lt;pan/Thumbnail/th2umb02&gt;</pan:id>"),
             "thumbnail id in bracket form inside the struct: {desc}"
         );
-        let parsed = parse_packet(&build_packet(&p)).unwrap();
+        let parsed = parse_packet(&build_packet(&p, &crate::Addresses::unscoped())).unwrap();
         let th = parsed
             .iter()
             .flat_map(|s| s.structs.iter())
@@ -1548,18 +1559,18 @@ mod flat_block_tests {
     #[test]
     fn bracket_of_iri_covers_pan_and_other_kit_iris() {
         assert_eq!(
-            bracket_of_iri("https://repolex.ai/pan/Image/abc"),
+            crate::Addresses::unscoped().bracket("https://repolex.ai/pan/Image/abc"),
             "<pan/Image/abc>"
         );
         assert_eq!(
-            bracket_of_iri("https://repolex.ai/pan/Enrichment/x1"),
+            crate::Addresses::unscoped().bracket("https://repolex.ai/pan/Enrichment/x1"),
             "<pan/Enrichment/x1>"
         );
         assert_eq!(
-            bracket_of_iri("https://repolex.ai/copia/Moment/m1"),
+            crate::Addresses::unscoped().bracket("https://repolex.ai/copia/Moment/m1"),
             "<copia/Moment/m1>"
         );
-        assert_eq!(bracket_of_iri("urn:other"), "urn:other");
+        assert_eq!(crate::Addresses::unscoped().bracket("urn:other"), "urn:other");
     }
 
     /// Dev aid, not a check: with `PAN_SAMPLE_PNG=/path/out.png` set, write a
@@ -1610,7 +1621,7 @@ mod flat_block_tests {
                     request: None,
                 }],
             )],
-        });
+        }, &crate::Addresses::unscoped());
         let copia = "<rdf:Description rdf:about=\"\" xmlns:copia=\"https://repolex.ai/ontology/copia/\" xmlns:pan=\"https://repolex.ai/ontology/pan/\" xmlns:git-lex=\"https://repolex.ai/ontology/git-lex/\">\n  <copia:momentId>296pm7ygm6np-1-4</copia:momentId>\n  <copia:seed>4123927538</copia:seed>\n  <git-lex:createdDate>2026-09-04T21:31:34-07:00</git-lex:createdDate>\n  <pan:relatedToId>&lt;copia/Moment/296pm7ygm6np-1-4&gt;</pan:relatedToId>\n</rdf:Description>";
         let arrived = format!(
             "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n{copia}\n</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>"

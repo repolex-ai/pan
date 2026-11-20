@@ -230,7 +230,7 @@ fn the_graph_is_rebuilt_from_the_set_files_on_open() {
         };
         std::fs::write(
             dir.path().join("_ignore/ImageSet/handmade.nq"),
-            pan::imageset::build_imageset_file(&edited).unwrap(),
+            pan::imageset::build_imageset_file(&pan::Addresses::unscoped(), &edited).unwrap(),
         )
         .unwrap();
         // And the first set's file changed its description under the graph's feet.
@@ -244,7 +244,7 @@ fn the_graph_is_rebuilt_from_the_set_files_on_open() {
             dir.path()
                 .join("_ignore/ImageSet")
                 .join(format!("{}.nq", set.id)),
-            pan::imageset::build_imageset_file(&changed).unwrap(),
+            pan::imageset::build_imageset_file(&pan::Addresses::unscoped(), &changed).unwrap(),
         )
         .unwrap();
         (set, edited)
@@ -282,7 +282,7 @@ fn a_set_file_whose_name_and_id_disagree_refuses_the_open() {
     };
     std::fs::write(
         dir.path().join("_ignore/ImageSet/other.nq"),
-        pan::imageset::build_imageset_file(&p).unwrap(),
+        pan::imageset::build_imageset_file(&pan::Addresses::unscoped(), &p).unwrap(),
     )
     .unwrap();
     let err = match Pan::open(dir.path()) {

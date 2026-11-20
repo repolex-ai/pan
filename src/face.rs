@@ -224,7 +224,7 @@ impl Pan {
     /// `None` when no image's face reference lists it.
     pub fn image_of_face(&self, face_id: &str) -> Result<Option<(String, String)>> {
         crate::validate_pan_id(face_id)?;
-        let face_iri = format!("{}{CLASS}/{face_id}", crate::config::PAN_MEDIA_NS);
+        let face_iri = self.addresses().instance_iri(CLASS, face_id);
         let q = format!(
             "SELECT ?img WHERE {{ ?ref pan:item <{face_iri}> . ?img pan:{REF_LOCAL} ?ref . }}"
         );

@@ -5,6 +5,10 @@
 //!   pand start    the same as restart, kept because fingers remember it
 //!   pand stop     kill EVERY pand on this machine and exit
 //!   pand status   say whether one is running, and what it has been doing
+//!   pand move-addresses <store-id>
+//!                 with no pand running: rewrite one store's addresses to
+//!                 begin with the squad and user its soul's .lex/repo.yml
+//!                 names. The store as it was is kept beside the new one.
 //!
 //! There is no launchd job any more (Rob removed it, 2026-09-04): a terminal
 //! starts pand and owns it. `stop` still boots out the old label in case a
@@ -48,9 +52,10 @@ fn main() -> Result<()> {
         ["status"] => status(),
         ["check-config"] => check_config(None),
         ["check-config", file] => check_config(Some(file)),
+        ["move-addresses", store] => move_addresses(store),
         _ => {
             eprintln!(
-                "usage: pand | pand restart | pand stop | pand status | pand check-config [file]\n  (no flags; configure in {})",
+                "usage: pand | pand restart | pand stop | pand status | pand check-config [file] | pand move-addresses <store-id>\n  (no flags; configure in {})",
                 pan::daemon::config::config_dir()
                     .join("config.yml")
                     .display()
@@ -371,4 +376,40 @@ fn check_config(file: Option<&str>) -> Result<()> {
             std::process::exit(1);
         }
     }
+}
+
+/// `pand move-addresses <store-id>`: move one store's addresses to the root
+/// its soul's `.lex/repo.yml` declares. Runs only while no pand is up; the
+/// store's lock is taken for the length of the move.
+fn move_addresses(store_id: &str) -> Result<()> {
+    refuse_if_already_running();
+    let cfg = pan::daemon::config::DaemonConfig::load()?;
+    let entries = pan::daemon::registry::resolve_all(&cfg.stores)?;
+    let Some(entry) = entries.iter().find(|e| e.id == store_id) else {
+        let known: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        anyhow::bail!("no store with the id {store_id}; the stores in the config are: {}", known.join(", "));
+    };
+    let layout = pan::layout::PanLayout::resolve(&entry.root, cfg.media_root_for(&entry.id).as_deref());
+    let declared = pan::address::declared_at(&entry.root)?.addresses;
+    let Some(stored) = pan::migrate::stored_root(&layout)? else {
+        println!("{store_id}: nothing is stored yet; it will open under {}", declared.root());
+        return Ok(());
+    };
+    if stored == declared.root() {
+        println!("{store_id}: its addresses already begin with {stored}; nothing to move");
+        return Ok(());
+    }
+    println!("{store_id} at {}: moving addresses from {stored} to {}", entry.root.display(), declared.root());
+    let started = std::time::Instant::now();
+    let r = pan::migrate::move_addresses(&layout, &stored, declared.root(), &|line| println!("  {line}"))?;
+    println!(
+        "{store_id}: moved in {:.0?}. {} statements ({} rewritten), {} files rewritten, {} files needed nothing. Kept: {}",
+        started.elapsed(),
+        r.statements,
+        r.statements_changed,
+        r.files_rewritten,
+        r.files_unchanged,
+        r.kept.display()
+    );
+    Ok(())
 }

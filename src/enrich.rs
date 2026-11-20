@@ -24,7 +24,8 @@ use oxigraph::io::RdfFormat;
 use oxigraph::model::{NamedNode, Quad, Term};
 use std::path::Path;
 
-use crate::config::{now_local, PAN_MEDIA_NS, PAN_NS};
+use crate::address::Addresses;
+use crate::config::{now_local, PAN_NS};
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
@@ -67,8 +68,8 @@ impl EnrichmentRecord {
     }
 
     /// This record's full angle-bracket IRI.
-    pub fn iri(&self) -> String {
-        format!("{PAN_MEDIA_NS}{}/{}", self.class, self.id)
+    pub fn iri(&self, addr: &Addresses) -> String {
+        addr.instance_iri(&self.class, &self.id)
     }
 }
 
@@ -135,8 +136,8 @@ impl EnrichmentRef {
 
     /// This reference's full IRI, `<pan/Enrichment/id>` — the subject the data
     /// file opens with and the node the image's XMP names.
-    pub fn iri(&self) -> String {
-        format!("{PAN_MEDIA_NS}Enrichment/{}", self.id)
+    pub fn iri(&self, addr: &Addresses) -> String {
+        addr.instance_iri("Enrichment", &self.id)
     }
 }
 
@@ -148,8 +149,8 @@ impl EnrichmentRef {
 ///
 /// `ref_iri` is the reference's IRI (`<pan/Enrichment/id>`), the same node the
 /// image's XMP names: image → reference → item.
-pub fn build_data_file(ref_iri: &str, records: &[EnrichmentRecord]) -> Result<String> {
-    quads_to_nquads(&record_quads(ref_iri, records)?)
+pub fn build_data_file(addr: &Addresses, ref_iri: &str, records: &[EnrichmentRecord]) -> Result<String> {
+    quads_to_nquads(&record_quads(addr, ref_iri, records)?)
 }
 
 /// Serialize quads as N-Quads text.
@@ -164,21 +165,21 @@ pub fn quads_to_nquads(quads: &[Quad]) -> Result<String> {
 
 /// The quads a data file's content contributes to the graph — produced from
 /// the SAME records the file is written from, so store and file cannot drift.
-pub fn record_quads(ref_iri: &str, records: &[EnrichmentRecord]) -> Result<Vec<Quad>> {
+pub fn record_quads(addr: &Addresses, ref_iri: &str, records: &[EnrichmentRecord]) -> Result<Vec<Quad>> {
     let reference =
         NamedNode::new(ref_iri).map_err(|e| anyhow!("bad reference IRI {ref_iri}: {e}"))?;
     let link = NamedNode::new(format!("{PAN_NS}item")).expect("pan:item");
     let mut quads = Vec::with_capacity(records.len() * 6);
     for r in records {
-        let subj = NamedNode::new(r.iri()).map_err(|e| anyhow!("bad record IRI: {e}"))?;
+        let subj = NamedNode::new(r.iri(addr)).map_err(|e| anyhow!("bad record IRI: {e}"))?;
         quads.push(Quad::new(
             reference.clone(),
             link.clone(),
             subj.clone(),
-            crate::config::pan_graph(),
+            addr.graph(),
         ));
     }
-    quads.extend(record_facts(records)?);
+    quads.extend(record_facts(addr, records)?);
     Ok(quads)
 }
 
@@ -187,25 +188,25 @@ pub fn record_quads(ref_iri: &str, records: &[EnrichmentRecord]) -> Result<Vec<Q
 /// hangs off an enrichment reference is reached through pan:item; the render
 /// request an image arrived with hangs off the image itself, and neither is a
 /// fact about the record.
-pub fn record_facts(records: &[EnrichmentRecord]) -> Result<Vec<Quad>> {
+pub fn record_facts(addr: &Addresses, records: &[EnrichmentRecord]) -> Result<Vec<Quad>> {
     let rdf_type = NamedNode::new(RDF_TYPE).expect("rdf:type");
     let mut quads = Vec::with_capacity(records.len() * 5);
     for r in records {
-        let subj = NamedNode::new(r.iri()).map_err(|e| anyhow!("bad record IRI: {e}"))?;
+        let subj = NamedNode::new(r.iri(addr)).map_err(|e| anyhow!("bad record IRI: {e}"))?;
         quads.push(Quad::new(
             subj.clone(),
             rdf_type.clone(),
             NamedNode::new(format!("{PAN_NS}{}", r.class))
                 .map_err(|e| anyhow!("bad class IRI: {e}"))?,
-            crate::config::pan_graph(),
+            addr.graph(),
         ));
-        quads.push(self_id_quad(&subj)?);
+        quads.push(self_id_quad(addr, &subj)?);
         if !r.model.is_empty() {
-            quads.push(pan_quad(&subj, "model", &r.model)?);
+            quads.push(pan_quad(addr, &subj, "model", &r.model)?);
         }
-        quads.push(pan_quad(&subj, "producedDate", &r.produced_date)?);
+        quads.push(pan_quad(addr, &subj, "producedDate", &r.produced_date)?);
         for (local, value) in &r.fields {
-            quads.push(pan_quad(&subj, local, value)?);
+            quads.push(pan_quad(addr, &subj, local, value)?);
         }
     }
     Ok(quads)
@@ -213,9 +214,9 @@ pub fn record_facts(records: &[EnrichmentRecord]) -> Result<Vec<Quad>> {
 
 /// The quads an [`EnrichmentRef`] contributes: the image's own index of what
 /// exists for it and where.
-pub fn ref_quads(image_iri: &str, ref_local: &str, r: &EnrichmentRef) -> Result<Vec<Quad>> {
+pub fn ref_quads(addr: &Addresses, image_iri: &str, ref_local: &str, r: &EnrichmentRef) -> Result<Vec<Quad>> {
     let image = NamedNode::new(image_iri).map_err(|e| anyhow!("bad image IRI {image_iri}: {e}"))?;
-    let node = NamedNode::new(r.iri()).map_err(|e| anyhow!("bad enrichment IRI: {e}"))?;
+    let node = NamedNode::new(r.iri(addr)).map_err(|e| anyhow!("bad enrichment IRI: {e}"))?;
     let rdf_type = NamedNode::new(RDF_TYPE).expect("rdf:type");
     let mut quads = vec![
         Quad::new(
@@ -223,7 +224,7 @@ pub fn ref_quads(image_iri: &str, ref_local: &str, r: &EnrichmentRef) -> Result<
             NamedNode::new(format!("{PAN_NS}{ref_local}"))
                 .map_err(|e| anyhow!("bad ref predicate: {e}"))?,
             node.clone(),
-            crate::config::pan_graph(),
+            addr.graph(),
         ),
         Quad::new(
             node.clone(),
@@ -240,34 +241,36 @@ pub fn ref_quads(image_iri: &str, ref_local: &str, r: &EnrichmentRef) -> Result<
                 }
             ))
             .expect("reference class IRI"),
-            crate::config::pan_graph(),
+            addr.graph(),
         ),
-        self_id_quad(&node)?,
-        pan_quad(&node, "model", &r.model)?,
-        pan_quad(&node, "path", &r.path)?,
+        self_id_quad(addr, &node)?,
+        pan_quad(addr, &node, "model", &r.model)?,
+        pan_quad(addr, &node, "path", &r.path)?,
     ];
     if ref_local == "regionData" {
         if let Some(count) = r.count {
-            quads.push(pan_quad(&node, "count", &count.to_string())?);
+            quads.push(pan_quad(addr, &node, "count", &count.to_string())?);
         }
     }
     if let Some(reply) = &r.model_reply_path {
-        quads.push(pan_quad(&node, "modelReplyPath", reply)?);
+        quads.push(pan_quad(addr, &node, "modelReplyPath", reply)?);
     }
     if let Some(req) = &r.request {
-        quads.push(pan_quad(&node, "requestNouns", &req.nouns)?);
+        quads.push(pan_quad(addr, &node, "requestNouns", &req.nouns)?);
         quads.push(pan_quad(
+            addr,
             &node,
             "requestMinConfidence",
             &req.min_confidence.to_string(),
         )?);
         quads.push(pan_quad(
+            addr,
             &node,
             "requestPolygonVerts",
             &req.polygon_verts.to_string(),
         )?);
     }
-    quads.push(pan_quad(&node, "producedDate", &r.produced_date)?);
+    quads.push(pan_quad(addr, &node, "producedDate", &r.produced_date)?);
     Ok(quads)
 }
 
@@ -276,22 +279,22 @@ pub fn ref_quads(image_iri: &str, ref_local: &str, r: &EnrichmentRef) -> Result<
 /// 2026-09-17: every fact Pan writes is pan:); pan:id is the universal id by
 /// owl:equivalentProperty in pan.ttl, so a git-lex or subtexture query still
 /// finds it. Every Pan node carries one.
-pub fn self_id_quad(node: &NamedNode) -> Result<Quad> {
+pub fn self_id_quad(addr: &Addresses, node: &NamedNode) -> Result<Quad> {
     Ok(Quad::new(
         node.clone(),
         NamedNode::new(format!("{PAN_NS}id")).map_err(|e| anyhow!("pan:id IRI: {e}"))?,
         node.clone(),
-        crate::config::pan_graph(),
+        addr.graph(),
     ))
 }
 
-fn pan_quad(subject: &NamedNode, local: &str, value: &str) -> Result<Quad> {
+fn pan_quad(addr: &Addresses, subject: &NamedNode, local: &str, value: &str) -> Result<Quad> {
     Ok(Quad::new(
         subject.clone(),
         NamedNode::new(format!("{PAN_NS}{local}"))
             .map_err(|e| anyhow!("bad predicate {local}: {e}"))?,
         crate::pan_literal(local, value),
-        crate::config::pan_graph(),
+        addr.graph(),
     ))
 }
 
@@ -337,7 +340,7 @@ mod tests {
     #[test]
     fn data_file_round_trips_through_a_real_rdf_parser() {
         let reference = "https://repolex.ai/pan/Enrichment/r7k2p9x4";
-        let nq = build_data_file(reference, &sample()).unwrap();
+        let nq = build_data_file(&crate::Addresses::unscoped(), reference, &sample()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("regions.nq");
         std::fs::write(&p, &nq).unwrap();
@@ -367,7 +370,7 @@ mod tests {
     #[test]
     fn empty_fields_never_become_empty_facts() {
         // maskPath was supplied empty: it must be ABSENT, not "".
-        let nq = build_data_file("https://repolex.ai/pan/Enrichment/a", &sample()).unwrap();
+        let nq = build_data_file(&crate::Addresses::unscoped(), "https://repolex.ai/pan/Enrichment/a", &sample()).unwrap();
         assert!(!nq.contains("maskPath"), "empty field is omitted entirely");
     }
 
@@ -376,10 +379,10 @@ mod tests {
         // The same records produce the same statements on both paths.
         let reference = "https://repolex.ai/pan/Enrichment/r7k2p9x4";
         let recs = sample();
-        let quads = record_quads(reference, &recs).unwrap();
+        let quads = record_quads(&crate::Addresses::unscoped(), reference, &recs).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("r.nq");
-        std::fs::write(&p, build_data_file(reference, &recs).unwrap()).unwrap();
+        std::fs::write(&p, build_data_file(&crate::Addresses::unscoped(), reference, &recs).unwrap()).unwrap();
         let from_file = read_data_file(&p).unwrap();
         assert_eq!(
             quads.len(),
@@ -391,7 +394,7 @@ mod tests {
     #[test]
     fn reference_quads_name_model_path_and_count() {
         let r = EnrichmentRef::new("sam3", "sam3/2026/08/17/k7m2p9x4.xml", Some(15));
-        let quads = ref_quads("https://repolex.ai/pan/Image/k7m2p9x4", "regionData", &r).unwrap();
+        let quads = ref_quads(&crate::Addresses::unscoped(), "https://repolex.ai/pan/Image/k7m2p9x4", "regionData", &r).unwrap();
         let has = |local: &str, val: &str| {
             quads.iter().any(|q| {
                 q.predicate.as_str() == format!("{PAN_NS}{local}")
@@ -415,7 +418,7 @@ mod tests {
     #[test]
     fn pose_reference_is_plain_and_carries_no_count() {
         let r = EnrichmentRef::new("rtmw-x-l", "image/pose/2026/09/16/abc.xml", Some(2));
-        let quads = ref_quads("https://repolex.ai/pan/Image/abcdefgh", "poseData", &r).unwrap();
+        let quads = ref_quads(&crate::Addresses::unscoped(), "https://repolex.ai/pan/Image/abcdefgh", "poseData", &r).unwrap();
         assert!(
             !quads
                 .iter()
@@ -435,7 +438,7 @@ mod tests {
     #[test]
     fn caption_reference_carries_no_count() {
         let r = EnrichmentRef::new("qwen/qwen3.8-27b", "image/caption/2026/09/16/abc.xml", None);
-        let quads = ref_quads("https://repolex.ai/pan/Image/abcdefgh", "captionData", &r).unwrap();
+        let quads = ref_quads(&crate::Addresses::unscoped(), "https://repolex.ai/pan/Image/abcdefgh", "captionData", &r).unwrap();
         assert!(
             !quads
                 .iter()

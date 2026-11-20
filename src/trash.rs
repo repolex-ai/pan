@@ -26,7 +26,7 @@
 //! done about the rest of the world: a set it was in may be gone, and
 //! anything that pointed at it and was changed since stays changed.
 
-use crate::{bare_id, bracket_iri, locked, now_local, write_atomic, Pan};
+use crate::{bare_id, locked, now_local, write_atomic, Pan};
 use anyhow::{anyhow, Context, Result};
 use oxigraph::model::Quad;
 use serde::{Deserialize, Serialize};
@@ -171,12 +171,8 @@ impl Pan {
                 oxigraph::model::Term::NamedNode(n) => Some(n.as_str().to_string()),
                 _ => None,
             })
-            .filter(|iri| {
-                crate::imageset::SET_KINDS
-                    .iter()
-                    .any(|k| iri.contains(&format!("/pan/{}/", k.class)))
-            })
-            .map(|iri| bracket_iri(&iri))
+            .filter(|iri| crate::imageset::set_kind_of_iri(self.addresses(), iri).is_some())
+            .map(|iri| self.addresses().bracket(&iri))
             .collect();
         sets.sort();
         let class = own
@@ -188,7 +184,7 @@ impl Pan {
             .to_string();
         Ok((
             Trashed {
-                id: bracket_iri(own.subject.as_str()),
+                id: self.addresses().bracket(own.subject.as_str()),
                 class,
                 iri: own.subject.as_str().to_string(),
                 trashed_date: now_local(),
@@ -327,6 +323,17 @@ impl Pan {
                 .for_reader(text.as_bytes())
                 .collect::<std::result::Result<_, _>>()
                 .context("parse the trashed statements")?;
+        // What was trashed while the store's addresses had another root
+        // would put a second shape of address into the store, and a store
+        // holds one.
+        let graph = self.addresses().graph();
+        if let Some(q) = statements.iter().find(|q| q.graph_name != graph) {
+            return Err(anyhow!(
+                "invalid restore: {id} was trashed under another address root (its statements are in {}, and this store's graph is <{}>). Nothing was restored.",
+                q.graph_name,
+                self.addresses().graph_iri()
+            ));
+        }
 
         for rel in &note.files {
             move_file(&dir.join(FILES).join(rel), &self.layout.abs(rel))?;

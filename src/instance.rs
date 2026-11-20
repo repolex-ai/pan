@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use oxigraph::model::{Literal, NamedNode, Quad, Term};
 
-use crate::config::{now_local, PAN_MEDIA_NS};
+use crate::config::now_local;
 use crate::{enrich, pan_iri, rdf_type, term_str, Pan, QueryResults};
 
 /// What the daemon knows about itself that the store cannot derive.
@@ -87,8 +87,8 @@ impl InstanceFacts {
     }
 }
 
-pub fn instance_iri(id: &str) -> Result<NamedNode> {
-    NamedNode::new(format!("{PAN_MEDIA_NS}Instance/{id}")).map_err(|e| anyhow!("instance IRI: {e}"))
+pub fn instance_iri(addr: &crate::Addresses, id: &str) -> Result<NamedNode> {
+    NamedNode::new(addr.instance_iri("Instance", id)).map_err(|e| anyhow!("instance IRI: {e}"))
 }
 
 impl Pan {
@@ -104,7 +104,7 @@ impl Pan {
     /// leaves no second node behind. The creation date survives a rewrite of
     /// the same id, since the record is the same record.
     pub fn declare_instance(&self, facts: &InstanceFacts) -> Result<()> {
-        let node = instance_iri(&facts.id())?;
+        let node = instance_iri(&self.addr, &facts.id())?;
         let existing: Vec<NamedNode> = match self.query("SELECT ?s WHERE { ?s a pan:Instance }")? {
             QueryResults::Solutions(sols) => sols
                 .filter_map(|r| r.ok())
@@ -124,7 +124,7 @@ impl Pan {
                     Some(s.into()),
                     None,
                     None,
-                    Some(crate::config::pan_graph().as_ref()),
+                    Some(self.addr.graph().as_ref()),
                 )
                 .collect::<std::result::Result<_, _>>()
                 .context("read instance node")?;
@@ -154,11 +154,11 @@ impl Pan {
                 node.clone(),
                 rdf_type(),
                 pan_iri("Instance"),
-                crate::config::pan_graph(),
+                self.addr.graph(),
             )
             .as_ref(),
         );
-        t.insert(enrich::self_id_quad(&node)?.as_ref());
+        t.insert(enrich::self_id_quad(&self.addr, &node)?.as_ref());
         t.insert(self.quad(&node, "createdDate", &created_date).as_ref());
         t.insert(self.quad(&node, "fsRoot", &fs_root).as_ref());
         t.insert(
@@ -175,7 +175,7 @@ impl Pan {
                     facts.listen_port.to_string(),
                     NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
                 ),
-                crate::config::pan_graph(),
+                self.addr.graph(),
             )
             .as_ref(),
         );
@@ -208,10 +208,10 @@ mod tests {
     fn the_encoded_segment_survives_the_bracket_and_iri_forms_unchanged() {
         let id = instance_id_from_root(Path::new("/Volumes/my disk/pän"));
         let iri = format!("https://repolex.ai/pan/Instance/{id}");
-        let bracket = crate::xmp::bracket_of_iri(&iri);
+        let bracket = crate::Addresses::unscoped().bracket(&iri);
         assert_eq!(bracket, format!("<pan/Instance/{id}>"));
         assert_eq!(
-            crate::iri_from_bracket(&bracket).as_deref(),
+            crate::Addresses::unscoped().iri_from_bracket(&bracket).as_deref(),
             Some(iri.as_str())
         );
     }
