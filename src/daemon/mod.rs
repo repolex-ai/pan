@@ -99,7 +99,7 @@ impl Daemon {
             if e.is_repo {
                 warn_if_not_ignored(&e.declared);
             }
-            let media_root = cfg.media_root_for(&e.folder);
+            let media_root = cfg.media_root_for(&e.id);
             let pan = Pan::open_with(&e.root, &e.id, media_root.as_deref())
                 .with_context(|| format!("open store {} at {}", e.id, e.root.display()))?;
             // The Instance is whatever pand is running over: every store it

@@ -130,7 +130,7 @@ struct ConfigYml {
     stores: Vec<PathBuf>,
     default: Option<PathBuf>,
     /// Where big media lives when not on the system drive: every store's
-    /// media root becomes `<media_volume>/<store folder>/media`. Absent = each
+    /// media root becomes `<media_volume>/<store name>/media`. Absent = each
     /// store's own `_ignore/media` pocket.
     media_volume: Option<PathBuf>,
     port: Option<u16>,
@@ -315,10 +315,8 @@ pub fn check_model_name(name: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// The folder name on the media volume for one store: `StoreEntry::folder`,
-/// six characters, as it has been on disk since 2026-09-18. It is the one
-/// place those characters are still used; nothing outside pand is handed
-/// them (goodlux, 2026-11-20).
+/// The folder name on the media volume for one store: the store's name
+/// (goodlux, 2026-11-20), so a folder listing reads like the routes do.
 pub fn media_folder_name(store_id: &str) -> String {
     store_id.to_string()
 }
@@ -532,11 +530,11 @@ mod tests {
         let p = dir.path().join("config.yml");
         std::fs::write(&p, "media_volume: /Volumes/p02\n").unwrap();
         let cfg = DaemonConfig::load_from(&p).unwrap();
-        // The id arrives already six characters (registry::store_id cuts it
+        // The folder is the store's name, as written (it once was a cut of
         // once, at the edge), and the folder is that id unchanged.
-        let root = cfg.media_root_for("700c5b").unwrap();
-        assert_eq!(root, PathBuf::from("/Volumes/p02/700c5b/pan"));
-        assert_eq!(media_folder_name("000000"), "000000");
+        let root = cfg.media_root_for("s3lk13").unwrap();
+        assert_eq!(root, PathBuf::from("/Volumes/p02/s3lk13/pan"));
+        assert_eq!(media_folder_name("default"), "default");
     }
 
     #[test]

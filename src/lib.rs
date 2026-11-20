@@ -1275,8 +1275,7 @@ pub struct PendingItem {
 pub struct Pan {
     pub cfg: PanConfig,
     pub layout: PanLayout,
-    /// The store's own identity: six characters, the start of a soul's genesis
-    /// SHA or of a bare store id (goodlux, 2026-09-18).
+    /// The store's name: its soul's user name, or a bare store's `storage_id`.
     pub store_id: String,
     /// The root every address and the graph name of this store are built
     /// on. Fixed at open, the same until the store is closed.
@@ -1486,8 +1485,9 @@ impl Pan {
         }
         // Exactly one store node, always. A store opened by a binary that used
         // the whole forty-character genesis hash left
-        // `<pan/Store/700c5bd4a9…>` behind; the id is six characters now
-        // (goodlux, 2026-09-18) and every store node that is not this one is
+        // `<pan/Store/700c5bd4a9…>` behind, and one that used six characters of it left
+        // `<pan/Store/700c5b>`; the id is the store's name now
+        // (goodlux, 2026-11-20) and every store node that is not this one is
         // removed whole, not left as a second answer to "where is the media".
         // Found through the two predicates a store node carries (its type
         // and its media root), each an index lookup. Until 2026-11-11 this

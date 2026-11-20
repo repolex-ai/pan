@@ -467,7 +467,7 @@ fn move_addresses(store_id: &str) -> Result<()> {
         let known: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
         anyhow::bail!("there is no store named {store_id}. A store is named by its soul's user name; the stores in the config are: {}", known.join(", "));
     };
-    let layout = pan::layout::PanLayout::resolve(&entry.root, cfg.media_root_for(&entry.folder).as_deref());
+    let layout = pan::layout::PanLayout::resolve(&entry.root, cfg.media_root_for(&entry.id).as_deref());
     let declared = pan::address::declared_at(&entry.root)?.addresses;
     let Some(stored) = pan::migrate::stored_root(&layout)? else {
         println!("{store_id}: nothing is stored yet; it will open under {}", declared.root());

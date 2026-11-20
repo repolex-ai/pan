@@ -215,7 +215,7 @@ a stage. The daemon's own log, `~/.pan/logs/pand.log`, is unchanged.
 Today it holds one line, the store's id. **Planned** shape:
 
 ```yaml
-storage_id: "0000000000000000000000000000000000000000"
+storage_id: default
 media: in-place                          # or a path; absent = the daemon's media volume
 stages: [caption, embed]                 # which of the daemon's stages run on this store
 prompts:
