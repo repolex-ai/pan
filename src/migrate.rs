@@ -113,12 +113,16 @@ impl Mover {
         let Some(rest) = iri.strip_prefix(&self.from) else {
             return Ok(None);
         };
-        // What is left is `namespace/Class/id`. Anything else under the old
-        // root is not an address this store wrote, and guessing would put
-        // someone else's thing under this store's name.
+        // What is left is `namespace/Class/id`: a namespace, then a class,
+        // which begins with a capital. An address under the old root whose
+        // second part is not a class is not one this store wrote (another
+        // store's address has a user name there), and guessing would put
+        // someone else's thing under this store's name. The id is taken as
+        // it is, slashes and all: a real store holds links a producer wrote
+        // with a path for an id, and they move like any other.
         let mut parts = rest.splitn(3, '/');
         let (ns, class, id) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-        if ns.is_empty() || class.is_empty() || id.is_empty() || id.contains('/') || !class.starts_with(|c: char| c.is_ascii_uppercase()) {
+        if ns.is_empty() || id.is_empty() || !class.starts_with(|c: char| c.is_ascii_uppercase()) {
             bail!("{iri} is under {} but is not namespace/Class/id", self.from);
         }
         Ok(Some(format!("{}{rest}", self.to)))
@@ -401,6 +405,11 @@ mod tests {
         assert!(m.moved("https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/abcd2345").is_err());
         assert!(m.moved("https://repolex.ai/pan/Image").is_err());
         assert!(m.moved("https://repolex.ai/pan/image/abcd2345").is_err());
+        // An id with a path in it, as one real store holds: moved as it is.
+        assert_eq!(
+            moved("https://repolex.ai/copia/Outfit/COMFY_URL/system_stats").as_deref(),
+            Some("https://repolex.ai/7r1pl3f0rc3/w4r3z/copia/Outfit/COMFY_URL/system_stats")
+        );
     }
 
     #[test]
