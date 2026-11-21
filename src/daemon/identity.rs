@@ -273,8 +273,8 @@ mod tests {
         // Expired.
         let t = acting(&good_grant(), &me(), SERVICE, NOW - 7200, NOW - 1, &service_key());
         assert!(refused(&t).contains("expired"));
-        // Good for longer than a day.
-        let t = acting(&good_grant(), &me(), SERVICE, NOW - 10, NOW + 25 * 3600, &service_key());
+        // Good for longer than seven days.
+        let t = acting(&good_grant(), &me(), SERVICE, NOW - 10, NOW + 8 * 24 * 3600, &service_key());
         assert!(refused(&t).contains("lifetime"));
         // Altered after signing.
         let mut parts: Vec<String> = good_acting().split('.').map(String::from).collect();
@@ -362,8 +362,8 @@ mod tests {
         // Dated in the future.
         let t = sign(&header(), &claims(&me(), "subtexture", NOW + 600, NOW + 3600), &key());
         assert!(check(&t).unwrap_err().contains("future"));
-        // Good for longer than a day.
-        let t = sign(&header(), &claims(&me(), "subtexture", NOW - 10, NOW + 25 * 3600), &key());
+        // Good for longer than seven days.
+        let t = sign(&header(), &claims(&me(), "subtexture", NOW - 10, NOW + 8 * 24 * 3600), &key());
         assert!(check(&t).unwrap_err().contains("lifetime"));
         // Signed by the listed key, claiming to be another agent.
         let other = format!("{OLD}700c5b0000000000000000000000000000000000");

@@ -43,7 +43,7 @@ flate2 = "1"
 base64 = "0.22"
 # Checking a caller's signed token (daemon/identity.rs): the check every
 # Subtexture daemon shares.
-tessera = { git = "https://github.com/repolex-ai/tessera", rev = "7839d0e" }
+tessera = { git = "https://github.com/repolex-ai/tessera", rev = "1142eb6" }
 # Thumbnails: decode png/jpeg/webp/gif, resize, encode jpeg.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "tiff"] }
 
