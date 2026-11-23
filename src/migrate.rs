@@ -191,7 +191,7 @@ impl Mover {
 }
 
 /// Every `.nq` file the store keeps outside its oxigraph folders.
-fn record_files(layout: &Layout) -> Result<Vec<PathBuf>> {
+pub(crate) fn record_files(layout: &Layout) -> Result<Vec<PathBuf>> {
     let mut roots = vec![layout.pocket.clone()];
     if !layout.media_root.starts_with(&layout.pocket) {
         roots.push(layout.media_root.clone());

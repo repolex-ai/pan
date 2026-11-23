@@ -202,7 +202,7 @@ pub fn record_facts(addr: &Addresses, records: &[EnrichmentRecord]) -> Result<Ve
         ));
         quads.push(self_id_quad(addr, &subj)?);
         if !r.model.is_empty() {
-            quads.push(pan_quad(addr, &subj, "model", &r.model)?);
+            quads.push(pan_quad(addr, &subj, "enrichmentModel", &r.model)?);
         }
         quads.push(pan_quad(addr, &subj, "producedDate", &r.produced_date)?);
         for (local, value) in &r.fields {
@@ -244,7 +244,7 @@ pub fn ref_quads(addr: &Addresses, image_iri: &str, ref_local: &str, r: &Enrichm
             addr.graph(),
         ),
         self_id_quad(addr, &node)?,
-        pan_quad(addr, &node, "model", &r.model)?,
+        pan_quad(addr, &node, "enrichmentModel", &r.model)?,
         pan_quad(addr, &node, "path", &r.path)?,
     ];
     if ref_local == "regionData" {
@@ -403,7 +403,7 @@ mod tests {
         };
         assert!(has("path", "sam3/2026/08/17/k7m2p9x4.xml"));
         assert!(has("count", "15"));
-        assert!(has("model", "sam3"));
+        assert!(has("enrichmentModel", "sam3"));
         assert!(
             quads
                 .iter()

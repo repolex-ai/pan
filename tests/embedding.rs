@@ -2,7 +2,7 @@
 //! server's answer as `.json`, and — like every other stage — an XML data
 //! file holding the vectorData reference and the Embedding record, so the
 //! record is rebuildable from disk. The record's precision and provider are
-//! the values the SERVER reported; `pan:model` stays the index name pand
+//! the values the SERVER reported; `pan:enrichmentModel` stays the index name pand
 //! embeds with (goodlux, 2026-09-05: one index for Mac and Salad vectors).
 
 use pan::Pan;
@@ -140,7 +140,7 @@ fn one_embed_run_lands_npy_json_record_file_graph_and_xmp() {
         text.contains(&format!("<{ns}provider> \"salad\"")),
         "{text}"
     );
-    assert!(text.contains(&format!("<{ns}model> \"{INDEX}\"")), "{text}");
+    assert!(text.contains(&format!("<{ns}enrichmentModel> \"{INDEX}\"")), "{text}");
     assert!(text.contains(&format!("<{ns}dim> \"8\"")), "{text}");
     assert!(
         text.contains(&format!("<{ns}vectorPath> \"{base}.npy\"")),
@@ -155,7 +155,7 @@ fn one_embed_run_lands_npy_json_record_file_graph_and_xmp() {
     // Graph: image → reference (pan:path = the record file) → item → record,
     // with the server-reported precision and provider and the index name as model.
     let q = format!(
-        "SELECT ?path ?rec ?model ?dim ?prec ?prov ?vp ?pd WHERE {{ <{}> pan:vectorData ?d . ?d pan:path ?path ; pan:item ?rec . ?rec a pan:Embedding ; pan:model ?model ; pan:dim ?dim ; pan:precision ?prec ; pan:provider ?prov ; pan:vectorPath ?vp ; pan:producedDate ?pd . }}",
+        "SELECT ?path ?rec ?model ?dim ?prec ?prov ?vp ?pd WHERE {{ <{}> pan:vectorData ?d . ?d pan:path ?path ; pan:item ?rec . ?rec a pan:Embedding ; pan:enrichmentModel ?model ; pan:dim ?dim ; pan:precision ?prec ; pan:provider ?prov ; pan:vectorPath ?vp ; pan:producedDate ?pd . }}",
         put.iri
     );
     let got = rows(

@@ -7,6 +7,9 @@
 //!   pand status   say whether one is running, and what it has been doing
 //!   pand check-config [file]
 //!                 read a config file and say whether pand would accept it
+//!   pand rename-property <org/store> <from> <to>
+//!                 with no pand running: give a Pan property its new name in
+//!                 everything one store holds
 //!   pand move-addresses <org/store>
 //!                 with no pand running: rewrite one store's addresses to
 //!                 begin with the squad and user its soul's .lex/repo.yml
@@ -58,6 +61,7 @@ fn main() -> Result<()> {
         ["check-config"] => check_config(None),
         ["check-config", file] => check_config(Some(file)),
         ["move-addresses", store] => move_addresses(store),
+        ["rename-property", store, from, to] => rename_property(store, from, to),
         ["help"] | ["--help"] | ["-h"] => {
             println!("{}", help());
             Ok(())
@@ -123,6 +127,15 @@ fn help() -> String {
                [file] is the path of a config file to check; without it, the config\n      \
                file named above is checked.\n      \
                Use it after editing the config and before `pand restart`.\n\
+         \n  \
+           pand rename-property <org/store> <from> <to>\n      \
+               Give one of Pan's properties its new name in everything one store holds:\n      \
+               the graph, the record files, and the XMP inside each image and video.\n      \
+               <from> and <to> are the names without pan:, for example\n      \
+               pand rename-property 7r1pl3f0rc3/s3lk13 model enrichmentModel.\n      \
+               pand must be stopped first; this command refuses to run beside one.\n      \
+               Only the name changes. Stopped part way, the store does not open until\n      \
+               the same command has been run again to the end.\n\
          \n  \
            pand move-addresses <org/store>\n      \
                Rewrite every address in one store so it begins with the squad and user\n      \
@@ -457,6 +470,33 @@ fn check_config(file: Option<&str>) -> Result<()> {
             std::process::exit(1);
         }
     }
+}
+
+/// `pand rename-property <store-id> <from> <to>`: give one of Pan's own
+/// properties its new name in everything one store holds. Runs only while no
+/// pand is up; the store's lock is taken for the length of the rename.
+fn rename_property(store_id: &str, from: &str, to: &str) -> Result<()> {
+    refuse_if_already_running();
+    let cfg = pan::daemon::config::DaemonConfig::load()?;
+    let entries = pan::daemon::registry::resolve_all(&cfg.stores)?;
+    let Some(entry) = entries.iter().find(|e| e.id == store_id) else {
+        let known: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        anyhow::bail!("there is no store named {store_id}. A store is named org/store, for a soul squad/username; the stores in the config are: {}", known.join(", "));
+    };
+    let layout = pan::layout::PanLayout::resolve(&entry.root, cfg.media_root_for(&entry.id).as_deref());
+    println!("{store_id} at {}: renaming pan:{from} to pan:{to}", entry.root.display());
+    let started = std::time::Instant::now();
+    let r = pan::rename::rename_property(&layout, from, to, &|line| println!("  {line}"))?;
+    println!(
+        "{store_id}: renamed in {:.0?}. {} statements, {} of {} .nq files, {} of {} media files.",
+        started.elapsed(),
+        r.statements,
+        r.record_files,
+        r.record_files_seen,
+        r.media_files,
+        r.media_files_seen
+    );
+    Ok(())
 }
 
 /// `pand move-addresses <store-id>`: move one store's addresses to the root

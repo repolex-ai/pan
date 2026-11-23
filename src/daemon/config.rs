@@ -18,7 +18,7 @@ pub const DEFAULT_PORT: u16 = 7401;
 pub const DEFAULT_BIND: &str = "127.0.0.1";
 
 /// A configured model endpoint for one stage. `url` is where pand posts the
-/// image; `model` is the name pand records as `pan:model` on every record the
+/// image; `model` is the name pand records as `pan:enrichmentModel` on every record the
 /// stage writes, so "which model produced this" is data in the graph, never a
 /// guess from a URL.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -26,7 +26,7 @@ pub const DEFAULT_BIND: &str = "127.0.0.1";
 pub struct ModelEndpoint {
     pub url: String,
     /// THE MODEL'S NAME — one name, written by a person, used everywhere Pan
-    /// says which model did something: `pan:model` in the graph and in the
+    /// says which model did something: `pan:enrichmentModel` in the graph and in the
     /// file, the file name, the log line (goodlux, 2026-09-18). Lowercase
     /// letters, digits and single dashes; no periods, no spaces, no slashes.
     pub model: String,

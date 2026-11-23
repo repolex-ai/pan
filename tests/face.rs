@@ -112,7 +112,7 @@ fn one_face_run_lands_answer_vectors_records_graph_xmp_and_index() {
 
     // Graph: image → reference → item → Face, one per face, every field.
     let q = format!(
-        "SELECT ?rec ?bbox ?score ?lm ?hp ?vp ?dim ?model ?prec ?prov WHERE {{ <{}> pan:{REF_LOCAL} ?d . ?d pan:item ?rec . ?rec a pan:{CLASS} ; pan:bbox ?bbox ; pan:score ?score ; pan:{F_LANDMARKS} ?lm ; pan:{F_HEAD_POSE} ?hp ; pan:vectorPath ?vp ; pan:dim ?dim ; pan:model ?model ; pan:precision ?prec ; pan:provider ?prov . }} ORDER BY ?rec",
+        "SELECT ?rec ?bbox ?score ?lm ?hp ?vp ?dim ?model ?prec ?prov WHERE {{ <{}> pan:{REF_LOCAL} ?d . ?d pan:item ?rec . ?rec a pan:{CLASS} ; pan:bbox ?bbox ; pan:score ?score ; pan:{F_LANDMARKS} ?lm ; pan:{F_HEAD_POSE} ?hp ; pan:vectorPath ?vp ; pan:dim ?dim ; pan:enrichmentModel ?model ; pan:precision ?prec ; pan:provider ?prov . }} ORDER BY ?rec",
         put.iri
     );
     let recs = rows(

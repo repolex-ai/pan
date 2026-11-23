@@ -36,6 +36,7 @@ use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
 pub mod address;
 pub mod migrate;
+pub mod rename;
 pub mod config;
 pub mod convert;
 pub mod daemon;
@@ -1168,8 +1169,8 @@ mod perception_tests {
             );
         }
         // Properties declared on pan:Node rather than on an image are not in
-        // the list: model, path, producedDate, modelPromptPath.
-        for node_only in ["model", "path", "producedDate", "modelPromptPath"] {
+        // the list: enrichmentModel, path, producedDate, modelPromptPath.
+        for node_only in ["enrichmentModel", "path", "producedDate", "modelPromptPath"] {
             assert!(
                 !names.contains(&node_only.to_string()),
                 "{node_only} is on pan:Node, not on an image"
@@ -1347,6 +1348,14 @@ impl Pan {
         let declared = address::declared_at(root)?;
         let store = Store::open(&layout.oxigraph_root)
             .with_context(|| format!("open oxigraph at {}", layout.oxigraph_root.display()))?;
+        // A property has one name. A store still holding statements under a
+        // name pan.ttl has retired is not read under two names; it stays
+        // shut until the rename has been run on it.
+        if let Some((old, new)) = rename::retired_name_in(&store)? {
+            return Err(anyhow!(
+                "this store holds statements of pan:{old}, which is now named pan:{new}. Stop pand and run `pand rename-property {store_id} {old} {new}`, then start pand again."
+            ));
+        }
         // The root the store uses is the one its data already has; a new
         // store takes the one its repo declares. A store never holds two.
         let (addr, addresses_to_move) = match stored_root(&store)? {
@@ -2107,7 +2116,7 @@ impl Pan {
             .collect::<Vec<_>>()
             .join(", ");
         for s in rows(&format!(
-            "SELECT ?s ?p ?m WHERE {{ ?s ?p ?e . ?e pan:model ?m . FILTER(?p IN ({refs})) }}"
+            "SELECT ?s ?p ?m WHERE {{ ?s ?p ?e . ?e pan:enrichmentModel ?m . FILTER(?p IN ({refs})) }}"
         ))? {
             let p = get(&s, "p");
             if let Some(local) = p.strip_prefix(PAN_NS) {
@@ -2296,7 +2305,7 @@ impl Pan {
                     continue;
                 }
                 for node_iri in values {
-                    if let Some(m) = self.node_field(node_iri, "model")? {
+                    if let Some(m) = self.node_field(node_iri, "enrichmentModel")? {
                         if !models.contains(&m) {
                             models.push(m);
                         }
@@ -3149,7 +3158,7 @@ impl Pan {
             let Ok(node) = NamedNode::new(v.as_str()) else {
                 continue;
             };
-            models.extend(self.node_field(v, "model")?);
+            models.extend(self.node_field(v, "enrichmentModel")?);
             for field in ["path", "modelReplyPath"] {
                 rels.extend(self.node_field(v, field)?);
             }
@@ -3307,7 +3316,7 @@ impl Pan {
 
     /// Build the named vector index again from the graph and the `.npy`
     /// files, replacing whatever is on disk and in memory under that name.
-    /// Every record whose `pan:model` is the index name and that carries a
+    /// Every record whose `pan:enrichmentModel` is the index name and that carries a
     /// `pan:vectorPath` goes in: under the image's id when the record is an
     /// image embedding (reached through `pan:vectorData`), under its own id
     /// for everything else (a Face). The lock on the indexes is held
@@ -3321,7 +3330,7 @@ impl Pan {
         let mut indexes = locked(&self.indexes);
         let q = format!(
             "SELECT ?img ?link ?node ?vp WHERE {{ ?img ?link ?ref . ?ref pan:item ?node . \
-             ?node pan:vectorPath ?vp ; pan:model {} . }}",
+             ?node pan:vectorPath ?vp ; pan:enrichmentModel {} . }}",
             oxigraph::model::Literal::new_simple_literal(index_name)
         );
         // (id the vector is keyed by, the vector file's path from the media root)
@@ -3357,7 +3366,7 @@ impl Pan {
         rows.dedup();
         if rows.is_empty() {
             return Err(anyhow!(
-                "the graph names no vector for index {index_name}: no record with pan:model \
+                "the graph names no vector for index {index_name}: no record with pan:enrichmentModel \
                  {index_name:?} and a pan:vectorPath. Nothing to rebuild; a stage run writes \
                  the index as it goes."
             ));
@@ -3629,7 +3638,7 @@ impl Pan {
         let q = format!(
             "SELECT DISTINCT ?s WHERE {{
                ?s a pan:Image ; pan:vectorData ?e .
-               ?e pan:model \"{}\" ; pan:producedDate ?d .
+               ?e pan:enrichmentModel \"{}\" ; pan:producedDate ?d .
                FILTER(xsd:dateTime(?d) >= xsd:dateTime(\"{}\"))
              }}",
             index_name.replace('"', ""),
@@ -4362,7 +4371,7 @@ impl Pan {
                     if let Some(path) = f.get("path") {
                         refs.push(enrich::EnrichmentRef {
                             id: bare_id(node_iri),
-                            model: f.get("model").cloned().unwrap_or_default(),
+                            model: f.get("enrichmentModel").cloned().unwrap_or_default(),
                             path: path.clone(),
                             count: f.get("count").and_then(|c| c.parse().ok()),
                             produced_date: f.get("producedDate").cloned().unwrap_or_default(),

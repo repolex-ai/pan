@@ -183,7 +183,7 @@ impl WorkIndex {
                         fields.entry(s).or_default().insert(local, v);
                     }
                 }
-                "model" => {
+                "enrichmentModel" => {
                     if let Some(v) = lit(q) {
                         models.insert(s, v);
                     }

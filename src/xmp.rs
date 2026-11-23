@@ -117,7 +117,7 @@ fn serialize_enrichment(
         ));
         if !r.model.is_empty() {
             out.push_str(&format!(
-                "{indent}   <pan:model>{}</pan:model>\n",
+                "{indent}   <pan:enrichmentModel>{}</pan:enrichmentModel>\n",
                 xml_escape(&r.model)
             ));
         }

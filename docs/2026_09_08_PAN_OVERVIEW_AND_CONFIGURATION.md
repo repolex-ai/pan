@@ -432,7 +432,7 @@ its first write with the file's path and this:
 POST /pan/7r1pl3f0rc3/s3lk13/indexes/buffalo-l/rebuild
 ```
 
-That reads every record in the graph whose `pan:model` is the index name
+That reads every record in the graph whose `pan:enrichmentModel` is the index name
 and that carries a `pan:vectorPath`, loads each `.npy`, builds the index
 again and saves it over the damaged one. An image embedding is keyed by its
 image, a face by its Face record, the same as when the stage wrote them.

@@ -50,7 +50,7 @@
 //! grid needs one.
 //!
 //! `<model>` in a FILE NAME is the model id with every `/` turned into `-`
-//! (`qwen/qwen3.8-27b` → `qwen-qwen3.8-27b`); the graph's `pan:model` keeps
+//! (`qwen/qwen3.8-27b` → `qwen-qwen3.8-27b`); the graph's `pan:enrichmentModel` keeps
 //! the real id. A slash in a file name is a folder, and a model id must not
 //! make one.
 //!
