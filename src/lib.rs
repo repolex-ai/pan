@@ -3826,7 +3826,9 @@ impl Pan {
         // Who is left out, and (with a set) who is the only one let in.
         let mut excluded: HashSet<String> = req.exclude_ids.iter().map(|i| bare_id(i)).collect();
         if req.exclude_rejected {
-            let q = "SELECT ?s WHERE { ?s a pan:Image ; pan:isRejected ?v . FILTER(STR(?v) = \"true\") }";
+            // The plain pattern, not FILTER(STR(?v) = "true"): the filter
+            // made oxigraph walk every value, 9 s on s3lk13 against 10 ms.
+            let q = "SELECT ?s WHERE { ?s pan:isRejected true }";
             if let QueryResults::Solutions(sols) = self.query(q)? {
                 for sol in sols {
                     if let Some(t) = sol?.get("s") {
