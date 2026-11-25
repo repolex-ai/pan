@@ -1852,13 +1852,12 @@ async fn store_embeddings(
     let ix = index.clone();
     // The snapshot is taken under the index lock and released before the
     // first byte goes out, so a reader on a slow link never stalls search.
-    let (rows, keep) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let keep = match since.as_deref() {
-            Some(c) => Some(s.pan.embedded_since(&ix, c)?),
-            None => None,
-        };
-        let rows = s.pan.all_vectors(&ix)?;
-        Ok((rows, keep))
+    // With ?since=, only the vectors added since are read out of the index.
+    let rows = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        match since.as_deref() {
+            Some(c) => s.pan.vectors_since(&ix, c),
+            None => s.pan.all_vectors(&ix),
+        }
     })
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1876,10 +1875,7 @@ async fn store_embeddings(
             format!("store {store_id} has no index {index} (no vectors yet)"),
         ));
     };
-    let count = match &keep {
-        Some(k) => rows.ids.iter().filter(|id| k.contains(*id)).count(),
-        None => rows.ids.len(),
-    };
+    let count = rows.ids.len();
     let dim = rows.dim;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(16);
     let s = store.clone();
@@ -1896,11 +1892,6 @@ async fn store_embeddings(
         let mut chunk: Vec<u8> = Vec::with_capacity(CHUNK_ROWS * (dim * 12 + 64));
         let mut in_chunk = 0usize;
         for (i, id) in rows.ids.iter().enumerate() {
-            if let Some(k) = &keep {
-                if !k.contains(id) {
-                    continue;
-                }
-            }
             let vector = &rows.data[i * dim..(i + 1) * dim];
             match fmt.as_str() {
                 "ndjson" => {

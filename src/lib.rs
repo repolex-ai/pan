@@ -379,6 +379,13 @@ struct VectorIndex {
     next_key: u64,
     path: PathBuf,
     dirty: bool,
+    /// When this copy of the index was loaded into memory, in milliseconds
+    /// since the epoch, and every key added since, with when (in key order,
+    /// so in time order). It answers "what was added since" without reading
+    /// the graph. It is not saved: after a restart, a question about a time
+    /// before `loaded_ms` is answered from the graph instead.
+    loaded_ms: i64,
+    added: Vec<(i64, u64)>,
 }
 
 impl VectorIndex {
@@ -409,6 +416,8 @@ impl VectorIndex {
             next_key: 0,
             path,
             dirty: false,
+            loaded_ms: chrono::Utc::now().timestamp_millis(),
+            added: Vec::new(),
         })
     }
 
@@ -3303,6 +3312,7 @@ impl Pan {
         vi.next_key += 1;
         vi.id_to_key.insert(id.to_string(), key);
         vi.key_to_id.insert(key, id.to_string());
+        vi.added.push((chrono::Utc::now().timestamp_millis(), key));
         let needed = vi.id_to_key.len();
         if vi.index.capacity() < needed {
             vi.index.reserve(needed.max(1024))?;
@@ -3408,6 +3418,7 @@ impl Pan {
             vi.next_key += 1;
             vi.id_to_key.insert(id.clone(), key);
             vi.key_to_id.insert(key, id.clone());
+            vi.added.push((chrono::Utc::now().timestamp_millis(), key));
             vi.index
                 .add(key, &vec)
                 .map_err(|e| anyhow!("usearch add (id {id}, index {index_name}): {e}"))?;
@@ -3613,6 +3624,64 @@ impl Pan {
         let mut data: Vec<f32> = Vec::with_capacity(keys.len() * dim);
         let mut buf = vec![0f32; dim];
         for (key, id) in keys {
+            let found = vi
+                .index
+                .get(key, &mut buf)
+                .map_err(|e| anyhow!("read the vector of {id} from index {index_name}: {e}"))?;
+            if found == 0 {
+                continue;
+            }
+            ids.push(id.clone());
+            data.extend_from_slice(&buf);
+        }
+        Ok(Some(VectorRows { dim, ids, data }))
+    }
+
+    /// The vectors added to `index_name` at or after `since` (RFC3339 with a
+    /// zone): the changes feed behind `GET /embeddings?since=`. Only those
+    /// vectors are read out of the index. When `since` is after this copy of
+    /// the index was loaded, the answer comes from the in-memory list of
+    /// additions, without touching the graph; otherwise from the graph's
+    /// records ([`embedded_since`]), which is slow on a large store but right.
+    pub fn vectors_since(&self, index_name: &str, since: &str) -> Result<Option<VectorRows>> {
+        validate_index_name(index_name)?;
+        let since_ms = chrono::DateTime::parse_from_rfc3339(since)
+            .map_err(|e| anyhow!("since must be RFC3339 with a zone, e.g. 2026-11-04T08:00:00-08:00: {e}"))?
+            .timestamp_millis();
+        let from_memory: Option<Vec<u64>> = {
+            let mut indexes = locked(&self.indexes);
+            let Some(vi) = Self::index_loaded(&self.layout, &mut indexes, index_name)? else {
+                return Ok(None);
+            };
+            (since_ms >= vi.loaded_ms).then(|| {
+                let first = vi.added.partition_point(|(t, _)| *t < since_ms);
+                vi.added[first..].iter().map(|(_, k)| *k).collect()
+            })
+        };
+        let keys: Vec<u64> = match from_memory {
+            Some(keys) => keys,
+            None => {
+                let ids = self.embedded_since(index_name, since)?;
+                let mut indexes = locked(&self.indexes);
+                let Some(vi) = Self::index_loaded(&self.layout, &mut indexes, index_name)? else {
+                    return Ok(None);
+                };
+                let mut keys: Vec<u64> = ids.iter().filter_map(|id| vi.id_to_key.get(id).copied()).collect();
+                keys.sort_unstable();
+                keys
+            }
+        };
+        let mut indexes = locked(&self.indexes);
+        let Some(vi) = Self::index_loaded(&self.layout, &mut indexes, index_name)? else {
+            return Ok(None);
+        };
+        let dim = vi.dim;
+        let mut ids = Vec::with_capacity(keys.len());
+        let mut data: Vec<f32> = Vec::with_capacity(keys.len() * dim);
+        let mut buf = vec![0f32; dim];
+        for key in keys {
+            // A key added and then removed (a wipe, a redo) is gone.
+            let Some(id) = vi.key_to_id.get(&key) else { continue };
             let found = vi
                 .index
                 .get(key, &mut buf)
@@ -5100,6 +5169,38 @@ mod bulk_vector_tests {
         assert!(err.to_string().contains("RFC3339"), "{err}");
         // Another model's cursor sees nothing of this one.
         assert!(pan.embedded_since("other-model", "2000-01-01T00:00:00Z").unwrap().is_empty());
+    }
+
+    #[test]
+    fn vectors_since_reads_only_what_was_added_and_falls_back_to_the_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let pan = Pan::open(dir.path()).unwrap();
+        let model = "test-embed";
+        let none = serde_json::Map::new();
+        let a = pan.put(&tiny_png(1), Some("image/png")).unwrap();
+        pan.write_embedding(&a.id, model, model, &[1.0, 0.0, 0.0], &none).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let cursor = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let b = pan.put(&tiny_png(2), Some("image/png")).unwrap();
+        pan.write_embedding(&b.id, model, model, &[0.0, 1.0, 0.0], &none).unwrap();
+
+        // After the index was loaded: from memory, only b, with its vector.
+        let rows = pan.vectors_since(model, &cursor).unwrap().unwrap();
+        assert_eq!(rows.ids, vec![b.id.clone()]);
+        assert_eq!(rows.data, vec![0.0, 1.0, 0.0]);
+        // From the future: nothing.
+        assert!(pan.vectors_since(model, "2999-01-01T00:00:00Z").unwrap().unwrap().ids.is_empty());
+        // From before the index was loaded: the graph answers, both.
+        let both = pan.vectors_since(model, "2000-01-01T00:00:00Z").unwrap().unwrap();
+        assert_eq!(both.ids, vec![a.id.clone(), b.id.clone()]);
+        // A store reopened (a restart) answers the same cursor from the graph.
+        drop(pan);
+        let pan = Pan::open(dir.path()).unwrap();
+        let again = pan.vectors_since(model, &cursor).unwrap().unwrap();
+        assert_eq!(again.ids, vec![b.id.clone()]);
+        assert!(pan.vectors_since(model, "2026-11-04T08:00:00").is_err());
+        assert!(pan.vectors_since("no-such-model", &cursor).unwrap().is_none());
     }
 }
 
