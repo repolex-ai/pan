@@ -309,6 +309,37 @@ impl ModelClient {
         Ok(out)
     }
 
+    /// `POST /percept/dino`: the image alone, a `vector` back (Iris, m3rc
+    /// 2026-11-25). The answer's other fields (`model`, `weights`,
+    /// `precision`, `provider`, `input_size`, `elapsed_seconds`) ride along
+    /// in `extra`; the stage checks `model` before writing anything.
+    pub async fn dino(
+        &self,
+        t: &Target,
+        bytes: &[u8],
+        media_type: &str,
+        meter: &Meter,
+    ) -> std::result::Result<SeeEmbed, CallError> {
+        let form = Form::new().part(
+            "image",
+            Self::image_part(bytes, media_type).map_err(|e| CallError::Terminal(e.to_string()))?,
+        );
+        let v = self.post(t, form, bytes.len() as u64, meter).await?;
+        let out: SeeEmbed = serde_json::from_value(v)
+            .map_err(|e| CallError::Transient(format!("dino shape: {e}")))?;
+        if out.vector.is_empty() {
+            return Err(CallError::Transient("dino returned no vector".into()));
+        }
+        if out.dim != 0 && out.dim != out.vector.len() {
+            return Err(CallError::Transient(format!(
+                "dino dim {} != vector length {}",
+                out.dim,
+                out.vector.len()
+            )));
+        }
+        Ok(out)
+    }
+
     /// `/percept/embed` with text and no image: the same model, the same
     /// space, so the vector can be searched against the images' index. The
     /// server embeds whichever of the two it is given (Iris `embed`, text

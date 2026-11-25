@@ -27,6 +27,31 @@ pub const REF_LOCALS: [&str; 6] = [
     crate::face::REF_LOCAL,
 ];
 
+/// What a stage waits for before an image is handed to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    None,
+    /// Segmentation grounds the nouns the caption listed.
+    SceneObjects,
+    /// The joint embedding embeds the captions with the pixels.
+    LongCaption,
+}
+
+impl Gate {
+    /// The gate by reference property: segmentation waits for scene
+    /// objects, the embedding for the long caption (goodlux, 2026-09-08).
+    /// Two stages can write the same reference: the DINO stage writes
+    /// `vectorData` too, from pixels alone, so it names its own gate
+    /// (`stages::gate_for`) instead of taking this one.
+    pub fn for_ref(ref_local: &str) -> Gate {
+        match ref_local {
+            "regionData" => Gate::SceneObjects,
+            "vectorData" => Gate::LongCaption,
+            _ => Gate::None,
+        }
+    }
+}
+
 /// One image as the ladder sees it.
 #[derive(Clone, Debug)]
 pub struct ImageRow {
@@ -229,12 +254,25 @@ impl WorkIndex {
         }
     }
 
-    /// The images a stage still has to do: newest first, at or after the
-    /// floor, without a record from this model, past the stage's gate.
+    /// The images a stage still has to do, with the gate its reference
+    /// property has always had (see [`Gate::for_ref`]).
     pub fn pending(
         &self,
         ref_local: &str,
         model: &str,
+        limit: usize,
+        since: Option<&str>,
+    ) -> Vec<PendingItem> {
+        self.pending_gated(ref_local, model, Gate::for_ref(ref_local), limit, since)
+    }
+
+    /// The images a stage still has to do: newest first, at or after the
+    /// floor, without a record from this model, past `gate`.
+    pub fn pending_gated(
+        &self,
+        ref_local: &str,
+        model: &str,
+        gate: Gate,
         limit: usize,
         since: Option<&str>,
     ) -> Vec<PendingItem> {
@@ -253,10 +291,10 @@ impl WorkIndex {
             if done.is_some_and(|d| d.contains(&r.iri)) {
                 continue;
             }
-            let gated = match ref_local {
-                "regionData" => !self.has_scene_objects.contains(&r.iri),
-                "vectorData" => !self.has_long_caption.contains(&r.iri),
-                _ => false,
+            let gated = match gate {
+                Gate::SceneObjects => !self.has_scene_objects.contains(&r.iri),
+                Gate::LongCaption => !self.has_long_caption.contains(&r.iri),
+                Gate::None => false,
             };
             if gated {
                 continue;
@@ -389,6 +427,11 @@ mod tests {
         w.set_needs("https://repolex.ai/pan/Image/aaa", true, false);
         assert_eq!(w.pending("regionData", "sam3", 5, None).len(), 1);
         assert!(w.pending("vectorData", "e", 5, None).is_empty());
+        assert_eq!(
+            w.pending_gated("vectorData", "dino", Gate::None, 5, None).len(),
+            1,
+            "a pixels-only embedder does not wait for the caption"
+        );
         let req = vec![("poseData".to_string(), "m".to_string())];
         assert!(w.complete_candidates(&req, 5).is_empty());
         w.mark_done("poseData", "m", "https://repolex.ai/pan/Image/aaa");

@@ -391,7 +391,7 @@ pub struct IndexRebuildResponse {
 
 #[derive(Deserialize, ToSchema)]
 pub struct RedoBody {
-    /// The stage to run again for this image: caption, embed, segment, pose, depth or face.
+    /// The stage to run again for this image: caption, embed, dino, segment, pose, depth or face.
     pub stage: String,
 }
 
@@ -848,14 +848,26 @@ async fn redo(
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             format!(
-                "{} is not a stage; one of caption, embed, segment, pose, depth, face",
+                "{} is not a stage; one of caption, embed, dino, segment, pose, depth, face",
                 body.stage
             ),
         ));
     };
+    // Two stages write vectorData (embed and dino): a redo of one forgets
+    // only its own model's vector, so the other's survives.
+    let model = if link == "vectorData" {
+        Some(d.cfg.models.get(body.stage.as_str()).map(|m| m.label()).ok_or_else(|| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("the {} stage is not in config.yml, so pand cannot tell which model's vector to forget", body.stage),
+            )
+        })?)
+    } else {
+        None
+    };
     let s2 = store.clone();
     let id2 = id.clone();
-    let r = tokio::task::spawn_blocking(move || s2.pan.forget_enrichment(&id2, link))
+    let r = tokio::task::spawn_blocking(move || s2.pan.forget_enrichment_of(&id2, link, model.as_deref()))
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(map_err)?;
@@ -1276,6 +1288,7 @@ async fn get_state(
     let mut stages_out = HashMap::new();
     for stage in [
         stages::STAGE_EMBED,
+        stages::STAGE_DINO,
         stages::STAGE_CAPTION,
         stages::STAGE_POSE,
         stages::STAGE_SEGMENT,

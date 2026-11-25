@@ -101,3 +101,37 @@ fn forgetting_a_stage_that_never_ran_is_a_no_op_and_a_bad_name_is_refused() {
     assert_eq!((r.files_removed, r.facts_removed), (0, 0));
     assert!(store.forget_enrichment(&put.id, "rating").is_err());
 }
+
+/// Two stages write vectorData (embed and dino, 2026-11-25): redoing one
+/// model's vector leaves the other model's record, files and index entry.
+#[test]
+fn forgetting_one_models_vector_keeps_the_other_models() {
+    const DINO: &str = "dinov3-vith16plus-s512-clsmean";
+    let (_dir, store) = open();
+    let put = store.put(&make_png(3), Some("image/png")).unwrap();
+    let extra = serde_json::Map::new();
+    let a: Vec<f32> = (0..8).map(|i| i as f32 / 8.0).collect();
+    let b: Vec<f32> = (0..16).map(|i| 1.0 - i as f32 / 16.0).collect();
+    store.write_embedding(&put.id, INDEX, INDEX, &a, &extra).unwrap();
+    let dino_rel = store.write_embedding(&put.id, DINO, DINO, &b, &extra).unwrap();
+    let dino_npy = store.layout.abs(&dino_rel).with_extension("npy");
+
+    store
+        .forget_enrichment_of(&put.id, "vectorData", Some(INDEX))
+        .unwrap();
+    let gate = pan::work::Gate::None;
+    assert_eq!(
+        store.pending_for_gated("vectorData", INDEX, gate, 10, None).unwrap().len(),
+        1,
+        "the joint embedding is pending again"
+    );
+    assert!(
+        store.pending_for_gated("vectorData", DINO, gate, 10, None).unwrap().is_empty(),
+        "the DINO vector is still recorded"
+    );
+    assert!(dino_npy.exists(), "the DINO vector file stays");
+    let (rows, missing) = store.vectors_for(DINO, &[put.id.clone()]).unwrap().unwrap();
+    assert_eq!(missing, 0, "the DINO index still holds the image: {}", rows.dim);
+    let f = facts(&store, &put.id);
+    assert_eq!(f[&format!("{}vectorData", pan::PAN_NS)].len(), 1);
+}

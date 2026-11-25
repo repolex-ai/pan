@@ -2435,6 +2435,20 @@ impl Pan {
         self.with_work(|w| w.pending(ref_local, model, limit, since))
     }
 
+    /// [`Self::pending_for`] with the gate named by the caller, for a stage
+    /// whose gate is not its reference property's (the DINO stage writes
+    /// `vectorData` and waits for nothing).
+    pub fn pending_for_gated(
+        &self,
+        ref_local: &str,
+        model: &str,
+        gate: work::Gate,
+        limit: usize,
+        since: Option<&str>,
+    ) -> Result<Vec<PendingItem>> {
+        self.with_work(|w| w.pending_gated(ref_local, model, gate, limit, since))
+    }
+
     /// Images that have every listed (reference, model) pair recorded but no
     /// `pan:enrichmentCompleteDate` yet — the ones the ladder can now mark ready.
     pub fn enrichment_complete_candidates(
@@ -3141,6 +3155,19 @@ impl Pan {
     /// memory may not be on disk yet (saves run every FLUSH_INTERVAL), so the
     /// names come from both. The node is an image for image embeddings and a
     /// Face record for face vectors.
+    /// Take `id` out of one index (opened from disk if need be), if it is there.
+    pub(crate) fn remove_from_index(&self, id: &str, index_name: &str) -> Result<()> {
+        let mut indexes = locked(&self.indexes);
+        if let Some(vi) = Self::index_loaded(&self.layout, &mut indexes, index_name)? {
+            if let Some(key) = vi.id_to_key.remove(id) {
+                vi.key_to_id.remove(&key);
+                vi.index.remove(key).ok();
+                vi.dirty = true;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn remove_from_indexes(&self, id: &str) -> Result<()> {
         validate_pan_id(id)?;
         let mut indexes = locked(&self.indexes);
@@ -3194,6 +3221,20 @@ impl Pan {
     /// 2026-10-04). `ref_local` is the reference property: vectorData,
     /// captionData, regionData, poseData or depthData.
     pub fn forget_enrichment(&self, id: &str, ref_local: &str) -> Result<ForgetReport> {
+        self.forget_enrichment_of(id, ref_local, None)
+    }
+
+    /// [`Self::forget_enrichment`] for one model's result only. Two stages
+    /// write `vectorData` (the joint embedding and DINO, 2026-11-25), so
+    /// redoing one must not throw away the other's vector: with `model`
+    /// given, only references from that model go, and only that model's
+    /// index (indexes are named by model) loses the image.
+    pub fn forget_enrichment_of(
+        &self,
+        id: &str,
+        ref_local: &str,
+        model: Option<&str>,
+    ) -> Result<ForgetReport> {
         let Some(subject) = self.subject_for(id)? else {
             return Err(anyhow!("id not found: {id}"));
         };
@@ -3230,7 +3271,13 @@ impl Pan {
             let Ok(node) = NamedNode::new(v.as_str()) else {
                 continue;
             };
-            models.extend(self.node_field(v, "enrichmentModel")?);
+            let node_models = self.node_field(v, "enrichmentModel")?;
+            if let Some(m) = model {
+                if !node_models.iter().any(|x| x == m) {
+                    continue;
+                }
+            }
+            models.extend(node_models);
             for field in ["path", "modelReplyPath"] {
                 rels.extend(self.node_field(v, field)?);
             }
@@ -3290,9 +3337,15 @@ impl Pan {
                 .collect::<std::result::Result<_, _>>()
                 .context("scan for forget")?;
             for q in &qs {
+                // One model's redo keeps the other models' references.
+                if local == ref_local
+                    && !linked.iter().any(|n| q.object == Term::NamedNode(n.clone()))
+                {
+                    continue;
+                }
                 t.remove(q.as_ref());
+                report.facts_removed += 1;
             }
-            report.facts_removed += qs.len();
         }
         t.commit().context("commit forget")?;
         for rel in &rels {
@@ -3303,7 +3356,10 @@ impl Pan {
             }
         }
         if ref_local == "vectorData" {
-            self.remove_from_indexes(id)?;
+            match model {
+                Some(m) => self.remove_from_index(id, m)?,
+                None => self.remove_from_indexes(id)?,
+            }
         }
         if ref_local == face::REF_LOCAL {
             for fid in &face_ids {

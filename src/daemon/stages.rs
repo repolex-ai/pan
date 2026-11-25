@@ -14,6 +14,8 @@
 //! /percept/segment and /percept/face (an image upload, JSON back).
 //!
 //!   embed   → pan:Embedding and the vector index
+//!   dino    → pan:Embedding too, from the pixels alone, in its own index
+//!             (POST /percept/dino). It waits for nothing.
 //!   caption → pan:Caption, and the facts its JSON answer declares
 //!   pose    → one pan:Pose per detected person + skeleton overlay
 //!   sam3    → pan:Region per grounded prompt. The prompts are the nouns the
@@ -35,6 +37,10 @@ use crate::enrich::EnrichmentRecord;
 use crate::{gen_pan_id, PendingItem};
 
 pub const STAGE_EMBED: &str = "embed";
+/// The pixels-only image vector (DINOv3, goodlux 2026-11-25). It writes
+/// `vectorData` like embed, into an index named by its model, so the two
+/// never share a space and each keeps its own pending list.
+pub const STAGE_DINO: &str = "dino";
 pub const STAGE_CAPTION: &str = "caption";
 pub const STAGE_POSE: &str = "pose";
 pub const STAGE_SEGMENT: &str = "segment";
@@ -49,7 +55,7 @@ pub const STAGE_FACE: &str = crate::face::STAGE;
 /// per five minutes for one image).
 pub fn link_for(stage: &str) -> Option<&'static str> {
     match stage {
-        STAGE_EMBED => Some("vectorData"),
+        STAGE_EMBED | STAGE_DINO => Some("vectorData"),
         STAGE_CAPTION => Some("captionData"),
         STAGE_POSE => Some("poseData"),
         STAGE_SEGMENT => Some("regionData"),
@@ -58,6 +64,27 @@ pub fn link_for(stage: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// What a stage waits for. By reference property, except DINO: it writes
+/// `vectorData` like embed but sends pixels only, so it has no caption to
+/// wait for.
+pub fn gate_for(stage: &str, link: &str) -> crate::work::Gate {
+    match stage {
+        STAGE_DINO => crate::work::Gate::None,
+        _ => crate::work::Gate::for_ref(link),
+    }
+}
+
+/// Every stage, in the order a pass runs them.
+pub const STAGES: [&str; 7] = [
+    STAGE_EMBED,
+    STAGE_DINO,
+    STAGE_CAPTION,
+    STAGE_POSE,
+    STAGE_SEGMENT,
+    STAGE_DEPTH,
+    STAGE_FACE,
+];
 
 /// Run the ladder forever: ONE independent loop per enabled stage, plus one
 /// for the ready mark. A stage that is slow (captions with thinking on), held
@@ -68,14 +95,7 @@ pub fn link_for(stage: &str) -> Option<&'static str> {
 pub async fn run(d: Arc<Daemon>) {
     let every = PASS_INTERVAL;
     let mut loops = tokio::task::JoinSet::new();
-    for stage in [
-        STAGE_EMBED,
-        STAGE_CAPTION,
-        STAGE_POSE,
-        STAGE_SEGMENT,
-        STAGE_DEPTH,
-        STAGE_FACE,
-    ] {
+    for stage in STAGES {
         if !d.cfg.models.get(stage).map(|m| m.enabled).unwrap_or(false) {
             continue;
         }
@@ -238,14 +258,7 @@ pub async fn mark_enrichment_complete_pass(d: Arc<Daemon>) -> usize {
 pub async fn run_pass(d: Arc<Daemon>) -> usize {
     let mut done = 0usize;
     for store in d.stores.clone() {
-        for stage in [
-            STAGE_EMBED,
-            STAGE_CAPTION,
-            STAGE_POSE,
-            STAGE_SEGMENT,
-            STAGE_DEPTH,
-            STAGE_FACE,
-        ] {
+        for stage in STAGES {
             if !d.cfg.models.get(stage).map(|m| m.enabled).unwrap_or(false) {
                 continue;
             }
@@ -293,6 +306,14 @@ const SERVER_DOWN_HOLD: Duration = Duration::from_secs(5);
 /// (2026-09-08: 667 calls against an empty provider account in 80 minutes).
 const QUOTA_HOLD: Duration = Duration::from_secs(600);
 
+/// How an answer from a different model than config names begins. The
+/// index is named by the model, so a vector from another model (another
+/// backbone, another input size) would sit in the index as if comparable
+/// and poison every search and score over it. Nothing is written, and the
+/// stage holds as long as an empty provider account would: a server
+/// serving the wrong model is a setup fault, not a fact about the image.
+const WRONG_MODEL: &str = "server answered with model";
+
 async fn run_stage(d: Arc<Daemon>, store: Arc<StoreHandle>, stage: &'static str) -> Result<usize> {
     let ep = d
         .cfg
@@ -319,8 +340,9 @@ async fn run_stage(d: Arc<Daemon>, store: Arc<StoreHandle>, stage: &'static str)
         let s = store.clone();
         let model = ep.label();
         let since = d.cfg.backfill_since.clone();
+        let gate = gate_for(stage, link);
         tokio::task::spawn_blocking(move || {
-            s.pan.pending_for(link, &model, batch * 4, since.as_deref())
+            s.pan.pending_for_gated(link, &model, gate, batch * 4, since.as_deref())
         })
         .await??
     };
@@ -397,8 +419,11 @@ async fn run_stage(d: Arc<Daemon>, store: Arc<StoreHandle>, stage: &'static str)
                         || msg.contains("connection")
                         || msg.contains("timed out"));
                 let quota = !terminal && msg.contains("402 quota exceeded");
+                let wrong_model = !terminal && msg.starts_with(WRONG_MODEL);
                 let outcome = if terminal {
                     "terminal"
+                } else if wrong_model {
+                    "wrong-model"
                 } else if quota {
                     "quota"
                 } else if server_down {
@@ -407,8 +432,15 @@ async fn run_stage(d: Arc<Daemon>, store: Arc<StoreHandle>, stage: &'static str)
                     "transient"
                 };
                 log_call(outcome, Some(&msg));
+                if wrong_model {
+                    tracing::warn!(stage, url = %target.url, "{msg} — holding the stage for {}s", QUOTA_HOLD.as_secs());
+                }
                 d.record_attempt(&store.entry.id, &item.id, stage, msg, terminal);
-                if quota {
+                if wrong_model {
+                    crate::locked(&d.stage_hold)
+                        .insert(stage.to_string(), Instant::now() + QUOTA_HOLD);
+                    set.abort_all();
+                } else if quota {
                     crate::locked(&d.stage_hold)
                         .insert(stage.to_string(), Instant::now() + QUOTA_HOLD);
                     tracing::warn!(stage, url = %target.url, "provider account out of credit — holding the stage for {}s; add credits at the provider", QUOTA_HOLD.as_secs());
@@ -485,6 +517,32 @@ async fn run_one(
                 // Everything the server said besides the vector rides along:
                 // its HF model id, precision, provider … (some servers' answers
                 // label themselves). precision/provider land on the record.
+                s.pan
+                    .write_embedding(&id, &model, &model, &r.vector, &r.extra)
+                    .map(|_| ())
+            })
+            .await??;
+        }
+        STAGE_DINO => {
+            // Pixels only, the stored bytes as they are: the server resizes
+            // to the one recipe the model name spells out (short side 512,
+            // aspect kept, long side at most 1024, never cropped).
+            d.counters
+                .model_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let r = d.client.dino(t, &bytes, media_type, meter).await?;
+            let model = ep.label();
+            if let Some(said) = r.extra.get("model").and_then(|m| m.as_str()) {
+                if said != model {
+                    return Err(CallError::Transient(format!(
+                        "{WRONG_MODEL} {said}, config.yml names {model}; nothing written"
+                    ))
+                    .into());
+                }
+            }
+            let s = store.clone();
+            let id = item.id.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
                 s.pan
                     .write_embedding(&id, &model, &model, &r.vector, &r.extra)
                     .map(|_| ())
