@@ -1963,6 +1963,194 @@ async fn store_embeddings(
         .into_response())
 }
 
+/// The most ids one `POST /vectors` may ask for.
+const VECTORS_MAX_IDS: usize = 10_000;
+
+#[derive(Deserialize, ToSchema)]
+pub struct VectorsBody {
+    /// Index (embedding model) name; default the configured embed model.
+    #[serde(default)]
+    pub index: Option<String>,
+    /// The images, `<pan/Image/x>` or bare ids; at most 10,000.
+    pub ids: Vec<String>,
+    /// ndjson, f32 or f16 (default f16), the same records as GET /embeddings.
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+#[utoipa::path(post, path = "/pan/{org}/{store}/vectors", tag = "query",
+    params(("org" = String, Path, description = "the store's org"), ("store" = String, Path, description = "the store's name")),
+    request_body = VectorsBody,
+    responses((status = 200, description = "The vectors of the ids asked for, in the order asked, in GET /embeddings' record format. An id with no vector is left out: X-Pan-Count says how many records follow, X-Pan-Missing how many ids were left out."),
+              (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
+async fn store_vectors(
+    State(d): State<Shared>,
+    StoreKey(store_id): StoreKey,
+    Json(body): Json<VectorsBody>,
+) -> Result<Response, ApiError> {
+    let store = d.store_for(Some(&store_id)).map_err(map_err)?;
+    let index = body.index.clone().unwrap_or_else(|| default_index(&d, &store));
+    let format = body.format.clone().unwrap_or_else(|| "f16".into());
+    if !["ndjson", "f32", "f16"].contains(&format.as_str()) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, format!("format must be ndjson, f32 or f16, not {format}")));
+    }
+    if body.ids.len() > VECTORS_MAX_IDS {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("{} ids asked for; at most {VECTORS_MAX_IDS} per call. For the whole index, GET /embeddings.", body.ids.len()),
+        ));
+    }
+    let s = store.clone();
+    let ix = index.clone();
+    let ids = body.ids;
+    let found = tokio::task::spawn_blocking(move || s.pan.vectors_for(&ix, &ids))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(map_err)?;
+    let Some((rows, missing)) = found else {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("store {store_id} has no index {index} (no vectors yet)")));
+    };
+    let dim = rows.dim;
+    let mut out: Vec<u8> = Vec::with_capacity(rows.ids.len() * (dim * 4 + 16));
+    for (i, id) in rows.ids.iter().enumerate() {
+        let vector = &rows.data[i * dim..(i + 1) * dim];
+        match format.as_str() {
+            "ndjson" => {
+                #[derive(Serialize)]
+                struct Row<'a> {
+                    id: String,
+                    vector: &'a [f32],
+                }
+                let iri = store.pan.subject_for(id).ok().flatten().map(|n| n.into_string()).unwrap_or_else(|| id.clone());
+                serde_json::to_writer(&mut out, &Row { id: media_iri_bracket(&store.pan, &iri), vector })
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                out.push(b'\n');
+            }
+            "f32" => {
+                out.push(id.len() as u8);
+                out.extend_from_slice(id.as_bytes());
+                for v in vector {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            _ => {
+                out.push(id.len() as u8);
+                out.extend_from_slice(id.as_bytes());
+                for v in vector {
+                    out.extend_from_slice(&half::f16::from_f32(*v).to_le_bytes());
+                }
+            }
+        }
+    }
+    let (content_type, dtype) = match format.as_str() {
+        "ndjson" => ("application/x-ndjson", "float32-as-text"),
+        "f32" => ("application/octet-stream", "float32"),
+        _ => ("application/octet-stream", "float16"),
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::HeaderName::from_static("x-pan-dim"), dim.to_string()),
+            (header::HeaderName::from_static("x-pan-count"), rows.ids.len().to_string()),
+            (header::HeaderName::from_static("x-pan-missing"), missing.to_string()),
+            (header::HeaderName::from_static("x-pan-dtype"), dtype.to_string()),
+        ],
+        out,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize, ToSchema, Default)]
+pub struct ScoreWhere {
+    /// Score only the members of this ImageSet (`<pan/ImageSet/x>` or bare id).
+    #[serde(default)]
+    pub set_id: Option<String>,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct ScoreSlices {
+    /// The n images with the highest mean.
+    #[serde(default)]
+    pub top: usize,
+    /// The n images whose mean is nearest 0.5, ties to the wider spread.
+    #[serde(default)]
+    pub gray_zone: usize,
+    /// n images drawn uniformly from the rest.
+    #[serde(default)]
+    pub random: usize,
+}
+
+impl Default for ScoreSlices {
+    fn default() -> Self {
+        Self { top: 64, gray_zone: 128, random: 64 }
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct ScoreBody {
+    /// One entry per index: its name and one weight row per head, each as
+    /// long as the index's vectors. Every index has the same number of
+    /// heads, in the same order.
+    pub indexes: Vec<crate::ScoreIndex>,
+    /// One bias per head.
+    pub bias: Vec<f32>,
+    /// Leave out images with pan:isRejected true. Default true.
+    #[serde(default = "default_true")]
+    pub exclude_rejected: bool,
+    /// Further images to leave out (for example, ones already judged).
+    #[serde(default)]
+    pub exclude_ids: Vec<String>,
+    #[serde(default)]
+    pub r#where: ScoreWhere,
+    /// Default top 64, gray_zone 128, random 64.
+    #[serde(default)]
+    pub slices: ScoreSlices,
+    /// Also return every scored image as {id, mean, std, percentile}.
+    #[serde(default)]
+    pub include_all_scores: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[utoipa::path(post, path = "/pan/{org}/{store}/score", tag = "query",
+    params(("org" = String, Path, description = "the store's org"), ("store" = String, Path, description = "the store's name")),
+    request_body = ScoreBody,
+    responses((status = 200, body = crate::ScoreResult, description = "Every image scored by the caller's heads: head h is sigmoid(sum over indexes of weights·vector + bias[h]); each image gets the mean and population standard deviation of its heads and its percentile (rank of the mean among those scored, 0 to 1). Only the slices asked for come back, no image in two; nothing is stored."),
+              (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
+async fn store_score(
+    State(d): State<Shared>,
+    StoreKey(store_id): StoreKey,
+    Json(body): Json<ScoreBody>,
+) -> Result<Json<crate::ScoreResult>, ApiError> {
+    let store = d.store_for(Some(&store_id)).map_err(map_err)?;
+    let req = crate::ScoreRequest {
+        indexes: body.indexes,
+        bias: body.bias,
+        exclude_rejected: body.exclude_rejected,
+        exclude_ids: body.exclude_ids,
+        set_id: body.r#where.set_id,
+        top: body.slices.top,
+        gray_zone: body.slices.gray_zone,
+        random: body.slices.random,
+        include_all_scores: body.include_all_scores,
+    };
+    let s = store.clone();
+    let r = tokio::task::spawn_blocking(move || s.pan.score_store(&req))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| {
+            let m = e.to_string();
+            if m.starts_with("no such index") || m.contains("not found") {
+                ApiError(StatusCode::NOT_FOUND, m)
+            } else {
+                ApiError(StatusCode::BAD_REQUEST, m)
+            }
+        })?;
+    Ok(Json(r))
+}
+
 async fn imagesets_in(
     d: &Daemon,
     store_id: Option<&str>,
@@ -2410,11 +2598,11 @@ async fn videoset_remove(
 #[derive(OpenApi)]
 #[openapi(
     info(title = "pand", description = "The Pan daemon: every media store on this machine, one door. This document IS the interface spec."),
-    paths(health, whoami, stores, deliver, deliver_to, get_media, get_thumbnail, get_embedding, delete_media, delete_plan, store_trash, empty_store_trash, restore_trashed, get_facts, get_state, set_fields, unset_fields, query, search, similar_faces, rebuild_index, store_embeddings, store_images_changed, store_sparql_get, store_sparql_post,
+    paths(health, whoami, stores, deliver, deliver_to, get_media, get_thumbnail, get_embedding, delete_media, delete_plan, store_trash, empty_store_trash, restore_trashed, get_facts, get_state, set_fields, unset_fields, query, search, similar_faces, rebuild_index, store_embeddings, store_vectors, store_score, store_images_changed, store_sparql_get, store_sparql_post,
           imagesets, store_imagesets, create_imageset, create_store_imageset, get_imageset, delete_imageset, imageset_add, imageset_remove,
           videosets, store_videosets, create_videoset, create_store_videoset, get_videoset, delete_videoset, videoset_add, videoset_remove, imageset_set, videoset_set, rename_namespace, retype_dates, redo, add_xmp),
     components(schemas(HealthResponse, WhoAmI, TrashedOut, RestoredOut, StoreInfo, IndexInfo, Delivered, FactsResponse, StageStatus, StateResponse, QueryBody, SearchBody, SearchResponse, Hit, FaceHit, SimilarFacesResponse, IndexRebuildResponse, ErrorBody,
-                       ImageSetResponse, ImageSetDeleted, ImageSetCreateBody, ImageSetMemberBody, ImageSetSetBody, RenameNamespaceBody, RenameNamespaceResponse, RetypeDatesResponse, RetypedDatesOut, RedoBody, RedoResponse)),
+                       ImageSetResponse, ImageSetDeleted, ImageSetCreateBody, ImageSetMemberBody, ImageSetSetBody, RenameNamespaceBody, RenameNamespaceResponse, RetypeDatesResponse, RetypedDatesOut, RedoBody, RedoResponse, VectorsBody, ScoreBody, ScoreWhere, ScoreSlices, crate::ScoreIndex, crate::ScoreResult, crate::ScoredImage)),
     tags(
         (name = "meta", description = "Daemon + store status"),
         (name = "media", description = "Deliver, read, describe, delete"),
@@ -2468,6 +2656,14 @@ pub fn router(d: Shared) -> Router {
             // gzip/zstd when the client asks; the text form shrinks ~3.5x,
             // the binary forms barely (floats do not compress).
             get(store_embeddings).layer(tower_http::compression::CompressionLayer::new()),
+        )
+        .route(
+            "/{org}/{store}/vectors",
+            post(store_vectors).layer(tower_http::compression::CompressionLayer::new()),
+        )
+        .route(
+            "/{org}/{store}/score",
+            post(store_score).layer(tower_http::compression::CompressionLayer::new()),
         )
         .route(
             "/{org}/{store}/images",

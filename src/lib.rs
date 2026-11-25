@@ -508,6 +508,69 @@ pub struct VectorRows {
     pub data: Vec<f32>,
 }
 
+/// One index's part of a [`Pan::score_store`] request: a weight row per head,
+/// each as long as the index's vectors.
+#[derive(Debug, Clone, serde::Deserialize, utoipa::ToSchema)]
+pub struct ScoreIndex {
+    pub index: String,
+    pub heads: Vec<Vec<f32>>,
+}
+
+/// What [`Pan::score_store`] scores with, and what it hands back.
+#[derive(Debug, Clone, Default)]
+pub struct ScoreRequest {
+    pub indexes: Vec<ScoreIndex>,
+    pub bias: Vec<f32>,
+    pub exclude_rejected: bool,
+    pub exclude_ids: Vec<String>,
+    pub set_id: Option<String>,
+    pub top: usize,
+    pub gray_zone: usize,
+    pub random: usize,
+    pub include_all_scores: bool,
+}
+
+/// One image's score: the mean and spread of its heads' probabilities, and
+/// its percentile among everything scored in the same call.
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct ScoredImage {
+    pub id: String,
+    pub mean: f64,
+    pub std: f64,
+    pub percentile: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct ScoreResult {
+    /// Images scored.
+    pub scored: usize,
+    /// Images in the first index left out by the gates: rejected, named in
+    /// exclude_ids, or outside the set.
+    pub excluded: usize,
+    /// Images passing the gates but lacking a vector in one of the indexes.
+    pub missing_vectors: usize,
+    pub milliseconds: u64,
+    pub top: Vec<ScoredImage>,
+    pub gray_zone: Vec<ScoredImage>,
+    pub random: Vec<ScoredImage>,
+    /// Every scored image, when include_all_scores was asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all: Option<Vec<ScoredImage>>,
+}
+
+/// A dot product written so the compiler vectorises it: eight running sums.
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.zip(cb) {
+        for i in 0..8 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    acc.iter().sum::<f32>() + tail
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct IndexStats {
     pub dim: usize,
@@ -3695,6 +3758,225 @@ impl Pan {
         Ok(Some(VectorRows { dim, ids, data }))
     }
 
+    /// The vectors of the given images in one index, in the order asked
+    /// (`<pan/Image/x>`, `pan/Image/x` or the bare id). An id with no vector
+    /// in the index is left out, so `ids` may be shorter than the request;
+    /// the second value is how many were left out. None when there is no
+    /// such index.
+    pub fn vectors_for(&self, index_name: &str, wanted: &[String]) -> Result<Option<(VectorRows, usize)>> {
+        validate_index_name(index_name)?;
+        let mut indexes = locked(&self.indexes);
+        let Some(vi) = Self::index_loaded(&self.layout, &mut indexes, index_name)? else {
+            return Ok(None);
+        };
+        let dim = vi.dim;
+        let mut ids = Vec::with_capacity(wanted.len());
+        let mut data: Vec<f32> = Vec::with_capacity(wanted.len() * dim);
+        let mut buf = vec![0f32; dim];
+        let mut missing = 0usize;
+        for given in wanted {
+            let id = bare_id(given);
+            let Some(key) = vi.id_to_key.get(&id).copied() else {
+                missing += 1;
+                continue;
+            };
+            let found = vi
+                .index
+                .get(key, &mut buf)
+                .map_err(|e| anyhow!("read the vector of {id} from index {index_name}: {e}"))?;
+            if found == 0 {
+                missing += 1;
+                continue;
+            }
+            ids.push(id);
+            data.extend_from_slice(&buf);
+        }
+        Ok(Some((VectorRows { dim, ids, data }, missing)))
+    }
+
+    /// Score every image in the store with a caller's ensemble of linear
+    /// heads, and hand back only the slices asked for. Head `h` of image `x`
+    /// is `sigmoid(Σ_index heads[index][h] · x[index] + bias[h])`; each image
+    /// gets the mean and the spread (population standard deviation) of its
+    /// heads, and its percentile among everything scored (rank of the mean,
+    /// 0 lowest, 1 highest). An image is scored only when it has a vector in
+    /// every index named. Nothing is stored. The vectors are read out a few
+    /// thousand at a time, each batch under the index lock and scored after
+    /// it is released, so a search or an embed never waits more than a few
+    /// milliseconds behind it.
+    pub fn score_store(&self, req: &ScoreRequest) -> Result<ScoreResult> {
+        let started = std::time::Instant::now();
+        let heads_n = req.bias.len();
+        if req.indexes.is_empty() {
+            return Err(anyhow!("indexes is empty; name at least one index with its heads"));
+        }
+        if heads_n == 0 || heads_n > 64 {
+            return Err(anyhow!("bias has {heads_n} entries; give one bias per head, 1 to 64 heads"));
+        }
+        for ix in &req.indexes {
+            validate_index_name(&ix.index)?;
+            if ix.heads.len() != heads_n {
+                return Err(anyhow!(
+                    "index {} has {} heads and bias has {heads_n}; every index needs one weight row per head, in the same order as bias",
+                    ix.index,
+                    ix.heads.len()
+                ));
+            }
+        }
+        // Who is left out, and (with a set) who is the only one let in.
+        let mut excluded: HashSet<String> = req.exclude_ids.iter().map(|i| bare_id(i)).collect();
+        if req.exclude_rejected {
+            let q = "SELECT ?s WHERE { ?s a pan:Image ; pan:isRejected ?v . FILTER(STR(?v) = \"true\") }";
+            if let QueryResults::Solutions(sols) = self.query(q)? {
+                for sol in sols {
+                    if let Some(t) = sol?.get("s") {
+                        excluded.insert(bare_id(&term_str(t)));
+                    }
+                }
+            }
+        }
+        let only: Option<HashSet<String>> = match &req.set_id {
+            Some(set) => Some(
+                self.imageset_members(&bare_id(set))?
+                    .iter()
+                    .map(|i| bare_id(i))
+                    .collect(),
+            ),
+            None => None,
+        };
+        // The images to score: every id in the first index, in key order,
+        // that passes the gates. Dims are checked here, under the lock.
+        let candidates: Vec<String> = {
+            let mut indexes = locked(&self.indexes);
+            for ix in &req.indexes {
+                let vi = Self::index_loaded(&self.layout, &mut indexes, &ix.index)?
+                    .ok_or_else(|| anyhow!("no such index: {} (no vectors attached yet?)", ix.index))?;
+                for (h, w) in ix.heads.iter().enumerate() {
+                    if w.len() != vi.dim {
+                        return Err(anyhow!(
+                            "head {h} of index {} has {} weights; the index's vectors have {}",
+                            ix.index,
+                            w.len(),
+                            vi.dim
+                        ));
+                    }
+                }
+            }
+            let first = Self::index_loaded(&self.layout, &mut indexes, &req.indexes[0].index)?
+                .expect("checked just above");
+            let mut keyed: Vec<(u64, &String)> = first.id_to_key.iter().map(|(id, k)| (*k, id)).collect();
+            keyed.sort_unstable();
+            keyed
+                .into_iter()
+                .map(|(_, id)| id)
+                .filter(|id| !excluded.contains(*id))
+                .filter(|id| only.as_ref().map_or(true, |o| o.contains(*id)))
+                .cloned()
+                .collect()
+        };
+        let gated_out = {
+            let indexes = locked(&self.indexes);
+            indexes
+                .get(&req.indexes[0].index)
+                .map_or(0, |vi| vi.id_to_key.len())
+                .saturating_sub(candidates.len())
+        };
+        const BATCH: usize = 4096;
+        let mut scored: Vec<ScoredImage> = Vec::with_capacity(candidates.len());
+        let mut missing = 0usize;
+        let mut logits = vec![0f32; heads_n];
+        for batch in candidates.chunks(BATCH) {
+            // Copy this batch's vectors out under the lock: one block per
+            // index, a row per image, None where the image has no vector.
+            let mut blocks: Vec<(usize, Vec<f32>, Vec<bool>)> = Vec::with_capacity(req.indexes.len());
+            {
+                let mut indexes = locked(&self.indexes);
+                for ix in &req.indexes {
+                    let vi = Self::index_loaded(&self.layout, &mut indexes, &ix.index)?
+                        .ok_or_else(|| anyhow!("index {} went away while scoring", ix.index))?;
+                    let dim = vi.dim;
+                    let mut data = vec![0f32; batch.len() * dim];
+                    let mut have = vec![false; batch.len()];
+                    for (row, id) in batch.iter().enumerate() {
+                        let Some(key) = vi.id_to_key.get(id).copied() else { continue };
+                        let slot = &mut data[row * dim..(row + 1) * dim];
+                        if vi.index.get(key, slot).map_err(|e| anyhow!("read the vector of {id} from index {}: {e}", ix.index))? > 0 {
+                            have[row] = true;
+                        }
+                    }
+                    blocks.push((dim, data, have));
+                }
+            }
+            'image: for (row, id) in batch.iter().enumerate() {
+                logits.copy_from_slice(&req.bias);
+                for (ix, (dim, data, have)) in req.indexes.iter().zip(&blocks) {
+                    if !have[row] {
+                        missing += 1;
+                        continue 'image;
+                    }
+                    let x = &data[row * dim..(row + 1) * dim];
+                    for (h, w) in ix.heads.iter().enumerate() {
+                        logits[h] += dot_f32(w, x);
+                    }
+                }
+                let mut mean = 0f64;
+                let mut probs = [0f64; 64];
+                let probs = &mut probs[..heads_n];
+                for (p, l) in probs.iter_mut().zip(&logits) {
+                    *p = 1.0 / (1.0 + (-(*l as f64)).exp());
+                    mean += *p;
+                }
+                mean /= heads_n as f64;
+                let var = probs.iter().map(|p| (p - mean) * (p - mean)).sum::<f64>() / heads_n as f64;
+                scored.push(ScoredImage { id: id.clone(), mean, std: var.sqrt(), percentile: 0.0 });
+            }
+        }
+        // Percentile: rank of the mean among everything scored.
+        let mut order: Vec<usize> = (0..scored.len()).collect();
+        order.sort_by(|a, b| scored[*a].mean.total_cmp(&scored[*b].mean));
+        let last = scored.len().saturating_sub(1).max(1) as f64;
+        for (rank, i) in order.iter().enumerate() {
+            scored[*i].percentile = if scored.len() <= 1 { scored[*i].mean } else { rank as f64 / last };
+        }
+        // The slices: top by mean; then nearest 0.5 (ties to the wider
+        // spread); then a uniform random draw from what is left. No image
+        // is in two slices.
+        let mut taken = vec![false; scored.len()];
+        let mut top = Vec::with_capacity(req.top);
+        for i in order.iter().rev().take(req.top) {
+            taken[*i] = true;
+            top.push(scored[*i].clone());
+        }
+        let mut near: Vec<usize> = (0..scored.len()).filter(|i| !taken[*i]).collect();
+        near.sort_by(|a, b| {
+            let (sa, sb) = (&scored[*a], &scored[*b]);
+            (sa.mean - 0.5).abs().total_cmp(&(sb.mean - 0.5).abs()).then(sb.std.total_cmp(&sa.std))
+        });
+        let mut gray_zone = Vec::with_capacity(req.gray_zone);
+        for i in near.into_iter().take(req.gray_zone) {
+            taken[i] = true;
+            gray_zone.push(scored[i].clone());
+        }
+        let rest: Vec<usize> = (0..scored.len()).filter(|i| !taken[*i]).collect();
+        let random: Vec<ScoredImage> = {
+            use rand::seq::SliceRandom;
+            rest.choose_multiple(&mut rand::thread_rng(), req.random)
+                .map(|i| scored[*i].clone())
+                .collect()
+        };
+        let all = req.include_all_scores.then(|| scored.clone());
+        Ok(ScoreResult {
+            scored: scored.len(),
+            excluded: gated_out,
+            missing_vectors: missing,
+            milliseconds: started.elapsed().as_millis() as u64,
+            top,
+            gray_zone,
+            random,
+            all,
+        })
+    }
+
     /// The images whose embedding record for `index_name` (the model) was
     /// produced at or after `since`, an RFC3339 instant with a zone. The
     /// changes feed for a client holding a copy of the index: these are the
@@ -5169,6 +5451,70 @@ mod bulk_vector_tests {
         assert!(err.to_string().contains("RFC3339"), "{err}");
         // Another model's cursor sees nothing of this one.
         assert!(pan.embedded_since("other-model", "2000-01-01T00:00:00Z").unwrap().is_empty());
+    }
+
+    #[test]
+    fn vectors_for_and_score_store_across_two_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pan = Pan::open(dir.path()).unwrap();
+        let none = serde_json::Map::new();
+        let imgs: Vec<_> = (1..=4).map(|i| pan.put(&tiny_png(i), Some("image/png")).unwrap()).collect();
+        // Index "a" (3 dims) holds all four; index "b" (2 dims) only three.
+        let a_vecs = [[2.0, 0.0, 0.0], [0.0, 0.0, 0.0], [-2.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        for (img, v) in imgs.iter().zip(a_vecs) {
+            pan.write_embedding(&img.id, "a", "a", &v, &none).unwrap();
+        }
+        for img in &imgs[..3] {
+            pan.write_embedding(&img.id, "b", "b", &[1.0, 0.0], &none).unwrap();
+        }
+
+        // Vectors for given ids, in the order asked, any id form; unknowns left out.
+        let asked = vec![format!("<pan/Image/{}>", imgs[2].id), imgs[0].id.clone(), "nosuchid".into()];
+        let (rows, missing) = pan.vectors_for("a", &asked).unwrap().unwrap();
+        assert_eq!(rows.ids, vec![imgs[2].id.clone(), imgs[0].id.clone()]);
+        assert_eq!(rows.data, vec![-2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+        assert_eq!(missing, 1);
+
+        // Two heads. Head 0 reads a[0]; head 1 reads a[0] too, plus b[0] with
+        // weight 0 so index b only acts as a gate. bias 0.
+        let req = ScoreRequest {
+            indexes: vec![
+                ScoreIndex { index: "a".into(), heads: vec![vec![1.0, 0.0, 0.0], vec![1.0, 0.0, 0.0]] },
+                ScoreIndex { index: "b".into(), heads: vec![vec![0.0, 0.0], vec![0.0, 0.0]] },
+            ],
+            bias: vec![0.0, 0.0],
+            exclude_rejected: true,
+            top: 1,
+            gray_zone: 1,
+            random: 5,
+            include_all_scores: true,
+            ..Default::default()
+        };
+        let r = pan.score_store(&req).unwrap();
+        // imgs[3] has no vector in b: not scored.
+        assert_eq!((r.scored, r.missing_vectors, r.excluded), (3, 1, 0));
+        assert_eq!(r.top[0].id, imgs[0].id);
+        assert!((r.top[0].mean - 1.0 / (1.0 + (-2f64).exp())).abs() < 1e-6);
+        assert_eq!(r.top[0].percentile, 1.0);
+        assert_eq!(r.gray_zone[0].id, imgs[1].id);
+        assert!((r.gray_zone[0].mean - 0.5).abs() < 1e-9);
+        assert_eq!(r.random.len(), 1, "only one image is left for the random slice");
+        assert_eq!(r.random[0].id, imgs[2].id);
+        assert_eq!(r.all.as_ref().unwrap().len(), 3);
+
+        // A rejected image drops out of the next call.
+        pan.set_fields(&imgs[0].id, &[("isRejected".into(), serde_json::json!(true))]).unwrap();
+        let r = pan.score_store(&req).unwrap();
+        assert_eq!((r.scored, r.excluded), (2, 1));
+        assert!(r.all.unwrap().iter().all(|s| s.id != imgs[0].id));
+
+        // Heads that do not fit are refused, with the reason.
+        let mut bad = req.clone();
+        bad.bias = vec![0.0];
+        assert!(pan.score_store(&bad).unwrap_err().to_string().contains("heads"));
+        let mut bad = req.clone();
+        bad.indexes[0].heads[0] = vec![1.0];
+        assert!(pan.score_store(&bad).unwrap_err().to_string().contains("weights"));
     }
 
     #[test]
