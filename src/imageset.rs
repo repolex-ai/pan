@@ -33,6 +33,14 @@ use crate::{
     bare_id, enrich, gen_pan_id, now_local, pan_iri, validate_pan_id, write_atomic, Pan, PanLayout,
 };
 
+/// What [`Pan::mediaset_add_many`] did.
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+pub struct AddedToSet {
+    pub added: usize,
+    pub already: usize,
+    pub not_found: Vec<String>,
+}
+
 /// One kind of set: the set class, the one media class it holds, and the
 /// word the command line and the routes use for it.
 #[derive(Debug, PartialEq, Eq)]
@@ -636,6 +644,39 @@ impl Pan {
         }
         self.insert_quads(&[edge])?;
         self.restamp(media_id)
+    }
+
+    /// Put many media objects in one set. Each one is checked and written
+    /// exactly as [`Self::mediaset_add`] does; the answer counts what
+    /// happened instead of listing the set, so filling a set of 100,000
+    /// stays linear. Ids that are not media in this store are named back,
+    /// never silently skipped.
+    pub fn mediaset_add_many(
+        &self,
+        kind: &SetKind,
+        set_id: &str,
+        media_ids: &[String],
+    ) -> Result<AddedToSet> {
+        if self.mediaset_subject(kind, set_id)?.is_none() {
+            return Err(anyhow!("{} not found: {set_id}", kind.noun));
+        }
+        let mut out = AddedToSet::default();
+        for given in media_ids {
+            let media_id = bare_id(given);
+            if self.subject_for(&media_id)?.is_none() {
+                out.not_found.push(given.clone());
+                continue;
+            }
+            let edge = self.mediaset_edge(kind, set_id, &media_id)?;
+            if self.store.contains(edge.as_ref()).context("check membership")? {
+                out.already += 1;
+                continue;
+            }
+            self.insert_quads(&[edge])?;
+            self.restamp(&media_id)?;
+            out.added += 1;
+        }
+        Ok(out)
     }
 
     pub fn imageset_add(&self, set_id: &str, media_id: &str) -> Result<()> {

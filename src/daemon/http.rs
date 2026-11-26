@@ -52,6 +52,26 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for StoreKey {
 
 // ── DTOs ────────────────────────────────────────────────────────────────────
 
+/// `POST /pan/{org}/{store}/imagesets/{id}/add`: the media to put in the set.
+#[derive(Deserialize, ToSchema)]
+pub struct ImageSetMembersBody {
+    /// Each `<pan/Image/x>`, full IRI, or bare id; at most 10,000 per call.
+    pub media: Vec<String>,
+}
+
+/// What a store-scoped add did: counts, not the member list, so filling a
+/// large set stays fast.
+#[derive(Serialize, ToSchema)]
+pub struct ImageSetAdded {
+    pub id: String,
+    pub store: String,
+    pub added: usize,
+    /// Already in the set; nothing written.
+    pub already: usize,
+    /// Not media in this store; nothing written for these.
+    pub not_found: Vec<String>,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct StoreInfo {
     /// The squad, or `default`: the `{org}` of `/pan/{org}/{store}/…`.
@@ -2481,6 +2501,57 @@ async fn mediaset_member(
     mediaset_response(&store, kind, &set_id).map(Json)
 }
 
+// ── A set inside one named store. Every soul has its own `conversational`
+// set (goodlux, 2026-11-25), so a bare set id names several sets and the
+// unscoped routes above answer "ambiguous"; these name the store. ──
+
+#[utoipa::path(get, path = "/pan/{org}/{store}/imagesets/{id}", tag = "imageset", params(("org" = String, Path), ("store" = String, Path), ("id" = String, Path, description = "<pan/ImageSet/x>, full IRI, or bare id")),
+    responses((status = 200, body = ImageSetResponse), (status = 404, body = ErrorBody)))]
+async fn get_store_imageset(
+    State(d): State<Shared>,
+    StoreKey(store_id): StoreKey,
+    AxPath(path): AxPath<(String, String, String)>,
+) -> Result<Json<ImageSetResponse>, ApiError> {
+    let store = d.store_for(Some(&store_id)).map_err(map_err)?;
+    imageset_response(&store, &bare_id(&path.2)).map(Json)
+}
+
+const SET_ADD_MAX: usize = 10_000;
+
+#[utoipa::path(post, path = "/pan/{org}/{store}/imagesets/{id}/add", tag = "imageset", params(("org" = String, Path), ("store" = String, Path), ("id" = String, Path, description = "<pan/ImageSet/x>, full IRI, or bare id")),
+    request_body(content = ImageSetMembersBody, description = "The images to put in the set, at most 10,000"),
+    responses((status = 200, body = ImageSetAdded), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
+async fn store_imageset_add(
+    State(d): State<Shared>,
+    StoreKey(store_id): StoreKey,
+    AxPath(path): AxPath<(String, String, String)>,
+    Json(body): Json<ImageSetMembersBody>,
+) -> Result<Json<ImageSetAdded>, ApiError> {
+    if body.media.len() > SET_ADD_MAX {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("{} images in one call; send at most {SET_ADD_MAX} and call again for the rest", body.media.len()),
+        ));
+    }
+    let store = d.store_for(Some(&store_id)).map_err(map_err)?;
+    let set_id = bare_id(&path.2);
+    let s2 = store.clone();
+    let sid = set_id.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        s2.pan.mediaset_add_many(&crate::imageset::IMAGESET, &sid, &body.media)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(map_err)?;
+    Ok(Json(ImageSetAdded {
+        id: format!("<pan/ImageSet/{set_id}>"),
+        store: store.entry.id.clone(),
+        added: r.added,
+        already: r.already,
+        not_found: r.not_found,
+    }))
+}
+
 // ── VideoSets (pan.ttl 0.4.26, goodlux 2026-11-12): the same doors, for clips ──
 
 #[utoipa::path(get, path = "/pan/videosets", tag = "imageset",
@@ -2612,10 +2683,10 @@ async fn videoset_remove(
 #[openapi(
     info(title = "pand", description = "The Pan daemon: every media store on this machine, one door. This document IS the interface spec."),
     paths(health, whoami, stores, deliver, deliver_to, get_media, get_thumbnail, get_embedding, delete_media, delete_plan, store_trash, empty_store_trash, restore_trashed, get_facts, get_state, set_fields, unset_fields, query, search, similar_faces, rebuild_index, store_embeddings, store_vectors, store_score, store_images_changed, store_sparql_get, store_sparql_post,
-          imagesets, store_imagesets, create_imageset, create_store_imageset, get_imageset, delete_imageset, imageset_add, imageset_remove,
+          imagesets, store_imagesets, create_imageset, create_store_imageset, get_imageset, get_store_imageset, store_imageset_add, delete_imageset, imageset_add, imageset_remove,
           videosets, store_videosets, create_videoset, create_store_videoset, get_videoset, delete_videoset, videoset_add, videoset_remove, imageset_set, videoset_set, rename_namespace, retype_dates, redo, add_xmp),
     components(schemas(HealthResponse, WhoAmI, TrashedOut, RestoredOut, StoreInfo, IndexInfo, Delivered, FactsResponse, StageStatus, StateResponse, QueryBody, SearchBody, SearchResponse, Hit, FaceHit, SimilarFacesResponse, IndexRebuildResponse, ErrorBody,
-                       ImageSetResponse, ImageSetDeleted, ImageSetCreateBody, ImageSetMemberBody, ImageSetSetBody, RenameNamespaceBody, RenameNamespaceResponse, RetypeDatesResponse, RetypedDatesOut, RedoBody, RedoResponse, VectorsBody, ScoreBody, ScoreWhere, ScoreSlices, crate::ScoreIndex, crate::ScoreResult, crate::ScoredImage)),
+                       ImageSetResponse, ImageSetDeleted, ImageSetCreateBody, ImageSetMemberBody, ImageSetMembersBody, ImageSetAdded, ImageSetSetBody, RenameNamespaceBody, RenameNamespaceResponse, RetypeDatesResponse, RetypedDatesOut, RedoBody, RedoResponse, VectorsBody, ScoreBody, ScoreWhere, ScoreSlices, crate::ScoreIndex, crate::ScoreResult, crate::ScoredImage)),
     tags(
         (name = "meta", description = "Daemon + store status"),
         (name = "media", description = "Deliver, read, describe, delete"),
@@ -2660,6 +2731,8 @@ pub fn router(d: Shared) -> Router {
             "/{org}/{store}/imagesets",
             get(store_imagesets).post(create_store_imageset),
         )
+        .route("/{org}/{store}/imagesets/{id}", get(get_store_imageset))
+        .route("/{org}/{store}/imagesets/{id}/add", post(store_imageset_add))
         .route(
             "/{org}/{store}/videosets",
             get(store_videosets).post(create_store_videoset),

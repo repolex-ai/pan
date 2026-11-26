@@ -410,3 +410,30 @@ fn deleting_a_set_unlinks_every_member_and_removes_the_set_file_and_node() {
     assert!(store.imageset_get(&doomed).unwrap().is_none());
     assert_eq!(store.imageset_members(&keeper).unwrap().len(), 1);
 }
+
+/// Filling a set many at a time (2026-11-25, the origin back-fill): each
+/// image written as a single add would be, counted rather than listed, and
+/// an id that is no image here named back.
+#[test]
+fn adding_many_counts_new_already_and_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_at(dir.path());
+    store.imageset_create_with("conversational", None).unwrap();
+    let a = store.put(&make_png(4, 4, 1), Some("image/png")).unwrap();
+    let b = store.put(&make_png(4, 4, 2), Some("image/png")).unwrap();
+    store.imageset_add("conversational", &a.id).unwrap();
+    let r = store
+        .mediaset_add_many(
+            &pan::imageset::IMAGESET,
+            "conversational",
+            &[a.id.clone(), format!("<pan/Image/{}>", b.id), "nosuchid".into()],
+        )
+        .unwrap();
+    assert_eq!((r.added, r.already), (1, 1));
+    assert_eq!(r.not_found, ["nosuchid"]);
+    assert!(xmp_of(&store, &b.id).contains("ImageSet/conversational"));
+    assert_eq!(store.imageset_members("conversational").unwrap().len(), 2);
+    assert!(store
+        .mediaset_add_many(&pan::imageset::IMAGESET, "nope", &[a.id.clone()])
+        .is_err());
+}
