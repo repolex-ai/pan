@@ -514,6 +514,16 @@ pub struct VectorRows {
 pub struct ScoreIndex {
     pub index: String,
     pub heads: Vec<Vec<f32>>,
+    /// An index only some images have (a face, a person): an image without
+    /// a vector here is still scored, this index adding nothing for it.
+    /// Default false: an image missing the vector is not scored.
+    #[serde(default)]
+    pub optional: bool,
+    /// For an optional index: one number per head, added only when the
+    /// image HAS a vector here, so a model can tell "no face" from "a face
+    /// whose features sum to zero". Absent = nothing added.
+    #[serde(default)]
+    pub present_bias: Option<Vec<f32>>,
 }
 
 /// What [`Pan::score_store`] scores with, and what it hands back.
@@ -3878,7 +3888,29 @@ impl Pan {
                     ix.heads.len()
                 ));
             }
+            if let Some(pb) = &ix.present_bias {
+                if !ix.optional {
+                    return Err(anyhow!(
+                        "index {} has present_bias but is not optional; present_bias is for an index only some images have",
+                        ix.index
+                    ));
+                }
+                if pb.len() != heads_n {
+                    return Err(anyhow!(
+                        "index {} has {} present_bias entries and bias has {heads_n}; give one per head",
+                        ix.index,
+                        pb.len()
+                    ));
+                }
+            }
         }
+        // The images come from the indexes every image must have; an
+        // optional index only adds to what they let in.
+        let Some(base) = req.indexes.iter().position(|ix| !ix.optional) else {
+            return Err(anyhow!(
+                "every index is optional; name at least one index every scored image must have"
+            ));
+        };
         // Who is left out, and (with a set) who is the only one let in.
         let mut excluded: HashSet<String> = req.exclude_ids.iter().map(|i| bare_id(i)).collect();
         if req.exclude_rejected {
@@ -3920,7 +3952,7 @@ impl Pan {
                     }
                 }
             }
-            let first = Self::index_loaded(&self.layout, &mut indexes, &req.indexes[0].index)?
+            let first = Self::index_loaded(&self.layout, &mut indexes, &req.indexes[base].index)?
                 .expect("checked just above");
             let mut keyed: Vec<(u64, &String)> = first.id_to_key.iter().map(|(id, k)| (*k, id)).collect();
             keyed.sort_unstable();
@@ -3935,7 +3967,7 @@ impl Pan {
         let gated_out = {
             let indexes = locked(&self.indexes);
             indexes
-                .get(&req.indexes[0].index)
+                .get(&req.indexes[base].index)
                 .map_or(0, |vi| vi.id_to_key.len())
                 .saturating_sub(candidates.len())
         };
@@ -3969,12 +4001,20 @@ impl Pan {
                 logits.copy_from_slice(&req.bias);
                 for (ix, (dim, data, have)) in req.indexes.iter().zip(&blocks) {
                     if !have[row] {
+                        if ix.optional {
+                            continue;
+                        }
                         missing += 1;
                         continue 'image;
                     }
                     let x = &data[row * dim..(row + 1) * dim];
                     for (h, w) in ix.heads.iter().enumerate() {
                         logits[h] += dot_f32(w, x);
+                    }
+                    if let Some(pb) = &ix.present_bias {
+                        for (l, b) in logits.iter_mut().zip(pb) {
+                            *l += b;
+                        }
                     }
                 }
                 let mut mean = 0f64;
@@ -5537,8 +5577,18 @@ mod bulk_vector_tests {
         // weight 0 so index b only acts as a gate. bias 0.
         let req = ScoreRequest {
             indexes: vec![
-                ScoreIndex { index: "a".into(), heads: vec![vec![1.0, 0.0, 0.0], vec![1.0, 0.0, 0.0]] },
-                ScoreIndex { index: "b".into(), heads: vec![vec![0.0, 0.0], vec![0.0, 0.0]] },
+                ScoreIndex {
+                    index: "a".into(),
+                    heads: vec![vec![1.0, 0.0, 0.0], vec![1.0, 0.0, 0.0]],
+                    optional: false,
+                    present_bias: None,
+                },
+                ScoreIndex {
+                    index: "b".into(),
+                    heads: vec![vec![0.0, 0.0], vec![0.0, 0.0]],
+                    optional: false,
+                    present_bias: None,
+                },
             ],
             bias: vec![0.0, 0.0],
             exclude_rejected: true,
@@ -5573,6 +5623,52 @@ mod bulk_vector_tests {
         let mut bad = req.clone();
         bad.indexes[0].heads[0] = vec![1.0];
         assert!(pan.score_store(&bad).unwrap_err().to_string().contains("weights"));
+    }
+
+    #[test]
+    fn an_optional_index_adds_where_present_and_drops_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let pan = Pan::open(dir.path()).unwrap();
+        let none = serde_json::Map::new();
+        let imgs: Vec<_> = (1..=3).map(|i| pan.put(&tiny_png(i), Some("image/png")).unwrap()).collect();
+        for img in &imgs {
+            pan.write_embedding(&img.id, "a", "a", &[0.0, 0.0], &none).unwrap();
+        }
+        // Only the first two have a face; the second's features are zero.
+        pan.write_embedding(&imgs[0].id, "f", "f", &[1.0], &none).unwrap();
+        pan.write_embedding(&imgs[1].id, "f", "f", &[0.0], &none).unwrap();
+        let ix = |index: &str, w: Vec<f32>, optional: bool, pb: Option<Vec<f32>>| ScoreIndex {
+            index: index.into(),
+            heads: vec![w],
+            optional,
+            present_bias: pb,
+        };
+        let req = ScoreRequest {
+            // The optional index first: the images still come from "a".
+            indexes: vec![ix("f", vec![2.0], true, Some(vec![1.0])), ix("a", vec![0.0, 0.0], false, None)],
+            bias: vec![0.0],
+            include_all_scores: true,
+            ..Default::default()
+        };
+        let r = pan.score_store(&req).unwrap();
+        assert_eq!((r.scored, r.missing_vectors), (3, 0), "nobody dropped for lacking a face");
+        let mean = |id: &str| r.all.as_ref().unwrap().iter().find(|s| s.id == id).unwrap().mean;
+        let sig = |x: f64| 1.0 / (1.0 + (-x).exp());
+        assert!((mean(&imgs[0].id) - sig(3.0)).abs() < 1e-6, "weights plus presence");
+        assert!((mean(&imgs[1].id) - sig(1.0)).abs() < 1e-6, "a zero face still counts as present");
+        assert!((mean(&imgs[2].id) - 0.5).abs() < 1e-9, "no face adds nothing");
+
+        // At least one index every image must have.
+        let mut bad = req.clone();
+        bad.indexes.truncate(1);
+        assert!(pan.score_store(&bad).unwrap_err().to_string().contains("every index is optional"));
+        // present_bias belongs to optional indexes, one per head.
+        let mut bad = req.clone();
+        bad.indexes[1].present_bias = Some(vec![1.0]);
+        assert!(pan.score_store(&bad).unwrap_err().to_string().contains("not optional"));
+        let mut bad = req.clone();
+        bad.indexes[0].present_bias = Some(vec![1.0, 2.0]);
+        assert!(pan.score_store(&bad).unwrap_err().to_string().contains("one per head"));
     }
 
     #[test]
