@@ -4,7 +4,8 @@
 //!   pan put   [<org/store>] <file> [key=value …] → <pan/Image/id> or <pan/Video/id>; the fields set on it at once
 //!   pan info  <pan/Image/id>         → the facts the graph holds about it
 //!   pan state <pan/Image/id>         → what has been done to it (per stage)
-//!   pan query [<org/store>] "<sparql>" → W3C results JSON
+//!   pan query ['<id>' [name=value …]]  → run a STORED query by its id ('<soul/Query/x>'); alone, list them
+//!   pan sparql [<org/store>] "<sparql>" → W3C results JSON
 //!   pan stores                       → the stores this machine's pand manages
 //!   pan set   <pan/Image/id> key=value … → write any fact pan.ttl declares on an image (rating=4 isPicked=true)
 //!   pan unset <pan/Image/id> key …       → remove them
@@ -43,9 +44,15 @@ fn usage() -> ! {
                works wherever <pan/Image/id> does).\n  \
            pan state <pan/Image/id>\n      \
                Which stages have run for it and which are still queued.\n  \
-           pan query [<org/store>] \"<sparql>\"\n      \
-               Run a SPARQL query against one store's graph; the default store\n      \
-               when no store is named.\n  \
+           pan query ['<id>' [name=value …]]\n      \
+               Run a STORED query: a Query document saved in your soul or\n      \
+               delivered by a kit, fetched from gitlexd, named by its id in\n      \
+               quotes: pan query '<soul/Query/recent>'. Alone, lists them.\n      \
+               Pan runs only queries whose service is pan; any other is\n      \
+               refused and named for `syrinx query '<id>'`.\n  \
+           pan sparql [<org/store>] \"<sparql>\"\n      \
+               Run SPARQL you type against one store's graph; the default\n      \
+               store when no store is named.\n  \
            pan stores\n      \
                List the stores pand serves, with the default marked.\n  \
            pan set   <pan/Image/id> rating=4 isPicked=true isRejected=false\n      \
@@ -114,6 +121,81 @@ fn usage() -> ! {
 fn store_id_of(row: &serde_json::Value) -> Option<String> {
     let part = |k: &str| row.get(k).and_then(|x| x.as_str());
     Some(format!("{}/{}", part("org")?, part("store")?))
+}
+
+/// The soul this command runs in: the squad and username in the nearest
+/// `.lex/repo.yml` above the current folder.
+fn soul_names() -> Result<(String, String)> {
+    let mut dir = std::env::current_dir()?;
+    loop {
+        let yml = dir.join(".lex/repo.yml");
+        if yml.is_file() {
+            let v: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&yml)?)?;
+            let get = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+            return match (get("squad"), get("username")) {
+                (Some(q), Some(u)) => Ok((q, u)),
+                _ => bail!("{} has no squad and username, so it holds no stored queries Pan can reach.", yml.display()),
+            };
+        }
+        if !dir.pop() {
+            bail!("This folder is not inside a soul. Stored queries live in a soul: run `pan query` from inside one.");
+        }
+    }
+}
+
+/// `pan query ['<id>' [name=value …]]`: fetch a stored query from gitlexd,
+/// with its parameters put in, and run it here if it is a Pan query
+/// (goodlux, 2026-11-27).
+fn stored_query(c: &reqwest::blocking::Client, base: &str, rest: &[String]) -> Result<()> {
+    let (squad, username) = soul_names()?;
+    let gitlexd = std::env::var("GITLEXD_URL").unwrap_or_else(|_| "http://127.0.0.1:7880".to_string());
+    let soul = format!("{gitlexd}/git-lex/{squad}/{username}/query");
+    let token = std::process::Command::new("git")
+        .args(["lex", "identity", "token"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|t| !t.is_empty());
+    let send = |r: reqwest::blocking::RequestBuilder| match &token {
+        Some(t) => r.bearer_auth(t),
+        None => r,
+    };
+    let not_up = |e: reqwest::Error| if e.is_connect() { anyhow!("gitlexd is not running (start it with: gitlexd start)") } else { anyhow!("{e}") };
+    let Some((id, params)) = rest.split_first() else {
+        let v = check(send(c.get(&soul)).send().map_err(not_up)?)?;
+        for q in v.get("queries").and_then(|q| q.as_array()).into_iter().flatten() {
+            let text = |k: &str| q.get(k).and_then(|x| x.as_str()).unwrap_or("");
+            println!("{:<36} {:<9} {}", text("id"), q.get("service").and_then(|x| x.as_str()).unwrap_or("(none)"), text("title"));
+        }
+        return Ok(());
+    };
+    if id.contains(char::is_whitespace) || id.contains('{') {
+        bail!("That is SPARQL text. `pan query` runs a stored query by its id; run text with `pan sparql \"...\"`.");
+    }
+    let mut given = serde_json::Map::new();
+    for p in params {
+        let Some((k, v)) = p.split_once('=') else { bail!("'{p}' carries no value. A parameter is written name=value.") };
+        given.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+    }
+    let found = check(send(c.post(&soul).json(&serde_json::json!({ "id": id, "params": given }))).send().map_err(not_up)?)?;
+    let service = found.get("service").and_then(|x| x.as_str()).unwrap_or("");
+    if service != "pan" {
+        bail!("This query runs against {service}. Pan runs only pan queries.\nRun it with: syrinx query '{id}'");
+    }
+    let sparql = found.get("sparql").and_then(|x| x.as_str()).unwrap_or("");
+    let resp = c
+        .post(format!("{base}/query"))
+        .json(&serde_json::json!({ "store": format!("{squad}/{username}"), "query": sparql }))
+        .send()
+        .map_err(not_running)?;
+    let status = resp.status();
+    let text = resp.text()?;
+    if !status.is_success() {
+        return Err(anyhow!("{status}: {text}"));
+    }
+    println!("{text}");
+    Ok(())
 }
 
 fn base() -> Result<String> {
@@ -307,7 +389,8 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&v)?);
             Ok(())
         }
-        "query" => {
+        "query" => stored_query(&c, &base, &rest),
+        "sparql" => {
             let (user, sparql) = match rest.as_slice() {
                 [q] => (None, q.clone()),
                 [user, q] => (Some(user.clone()), q.clone()),
