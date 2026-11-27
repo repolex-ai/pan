@@ -479,6 +479,30 @@ impl ModelClient {
         Ok((parsed, v))
     }
 
+    /// The same face route asked to read expressions (`affect=true`, iris
+    /// 0d7e6b3, m3rc 2026-11-27): each face gains an `affect` object and
+    /// the answer names `affect_model`. The answer comes back whole; the
+    /// stage reads it (`signals::affect_vector`).
+    pub async fn face_affect(
+        &self,
+        t: &Target,
+        bytes: &[u8],
+        media_type: &str,
+        meter: &Meter,
+    ) -> std::result::Result<serde_json::Value, CallError> {
+        let form = Form::new()
+            .part(
+                "image",
+                Self::image_part(bytes, media_type).map_err(|e| CallError::Terminal(e.to_string()))?,
+            )
+            .text("affect", "true");
+        let v = self.post(t, form, bytes.len() as u64 + 11, meter).await?;
+        if v.get("faces").and_then(|f| f.as_array()).is_none() {
+            return Err(CallError::Transient("face: node answered without a faces list".into()));
+        }
+        Ok(v)
+    }
+
     /// `segment` (docs/2026_10_08_PAN_PERCEPTION_CONTRACT.md): `prompts` is one
     /// comma-separated string of nouns. Returns the parsed regions AND the
     /// whole response as it came, so the caller can keep everything the

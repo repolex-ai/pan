@@ -121,7 +121,7 @@ fn forgetting_one_models_vector_keeps_the_other_models() {
         .unwrap();
     let gate = pan::work::Gate::None;
     assert_eq!(
-        store.pending_for_gated("vectorData", INDEX, gate, 10, None).unwrap().len(),
+        store.pending_for_gated("vectorData", INDEX, gate.clone(), 10, None).unwrap().len(),
         1,
         "the joint embedding is pending again"
     );

@@ -50,6 +50,7 @@ pub mod instance;
 pub mod layout;
 pub mod npy;
 pub mod pngchunk;
+pub mod signals;
 pub mod thumbnail;
 pub mod trash;
 pub mod wire;

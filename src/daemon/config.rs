@@ -24,6 +24,9 @@ pub const DEFAULT_BIND: &str = "127.0.0.1";
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEndpoint {
+    /// Where the stage's calls go. Empty for a stage pand computes itself
+    /// (`stages::computed`), and refused there.
+    #[serde(default)]
     pub url: String,
     /// THE MODEL'S NAME — one name, written by a person, used everywhere Pan
     /// says which model did something: `pan:enrichmentModel` in the graph and in the
@@ -379,7 +382,7 @@ impl DaemonConfig {
         // The stages pand runs. A block under any other name would be
         // read and then never run, so it is refused here: a stage that goes
         // quiet is worse than a pand that will not start.
-        const STAGES: [&str; 7] = super::stages::STAGES;
+        const STAGES: [&str; 11] = super::stages::STAGES;
         for stage in models.keys() {
             if stage == "sam3" {
                 return Err(anyhow!(
@@ -395,9 +398,35 @@ impl DaemonConfig {
                 ));
             }
         }
+        for stage in models.keys() {
+            for need in super::stages::needs(stage) {
+                if !models.contains_key(*need) {
+                    return Err(anyhow!(
+                        "{}: the `{stage}:` stage reads what the `{need}:` stage found, and there is no `{need}:` block under `models:`. Add one, or take `{stage}:` out.",
+                        path.display()
+                    ));
+                }
+            }
+        }
         for (stage, m) in models.iter_mut() {
-            if m.url.is_empty() {
-                return Err(anyhow!("{}: every model needs a url", path.display()));
+            let computed = super::stages::computed(stage);
+            if computed && !m.url.is_empty() {
+                return Err(anyhow!(
+                    "{}: `{stage}:` is worked out by pand itself and calls nothing; take out its `url:` line",
+                    path.display()
+                ));
+            }
+            if !computed && m.url.is_empty() {
+                return Err(anyhow!("{}: the `{stage}:` stage needs a url", path.display()));
+            }
+            if let Some(fixed) = super::stages::fixed_model(stage) {
+                if label_of(&m.model) != fixed {
+                    return Err(anyhow!(
+                        "{}: `{stage}:` has model: {:?}, and this pand computes {fixed}. Write `model: {fixed}`; a different recipe needs a new pand.",
+                        path.display(),
+                        m.model
+                    ));
+                }
             }
             // A captioning stage without a prompt is a config that cannot
             // work, and pand says so at start rather than failing one image

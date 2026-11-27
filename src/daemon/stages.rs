@@ -46,6 +46,14 @@ pub const STAGE_POSE: &str = "pose";
 pub const STAGE_SEGMENT: &str = "segment";
 pub const STAGE_DEPTH: &str = crate::depth::STAGE;
 pub const STAGE_FACE: &str = crate::face::STAGE;
+/// Signals pand works out itself from what it stores (goodlux 2026-11-27;
+/// `signals.rs`). No url: nothing is called.
+pub const STAGE_COLOR: &str = "color-light";
+pub const STAGE_GEO: &str = "pose-geo";
+pub const STAGE_FACE_PRIMARY: &str = "face-primary";
+/// The main face's expression, from the face route asked with
+/// `affect=true` (m3rc, iris 0d7e6b3, 2026-11-27).
+pub const STAGE_AFFECT: &str = "face-affect";
 
 /// Which graph link a stage's completion is read from: the data REFERENCE
 /// (`pan:regionData`, …), not a record (records hang off the reference via `pan:item`). A run that
@@ -55,7 +63,9 @@ pub const STAGE_FACE: &str = crate::face::STAGE;
 /// per five minutes for one image).
 pub fn link_for(stage: &str) -> Option<&'static str> {
     match stage {
-        STAGE_EMBED | STAGE_DINO => Some("vectorData"),
+        STAGE_EMBED | STAGE_DINO | STAGE_COLOR | STAGE_GEO | STAGE_FACE_PRIMARY | STAGE_AFFECT => {
+            Some("vectorData")
+        }
         STAGE_CAPTION => Some("captionData"),
         STAGE_POSE => Some("poseData"),
         STAGE_SEGMENT => Some("regionData"),
@@ -65,18 +75,67 @@ pub fn link_for(stage: &str) -> Option<&'static str> {
     }
 }
 
-/// What a stage waits for. By reference property, except DINO: it writes
-/// `vectorData` like embed but sends pixels only, so it has no caption to
-/// wait for.
-pub fn gate_for(stage: &str, link: &str) -> crate::work::Gate {
+/// The stages whose records a stage reads, and so waits for.
+pub fn needs(stage: &str) -> &'static [&'static str] {
+    match stage {
+        STAGE_COLOR => &[STAGE_SEGMENT],
+        STAGE_GEO => &[STAGE_POSE, STAGE_FACE, STAGE_DEPTH, STAGE_SEGMENT],
+        STAGE_FACE_PRIMARY | STAGE_AFFECT => &[STAGE_FACE],
+        _ => &[],
+    }
+}
+
+/// The stages pand runs itself: no url, no model server.
+pub fn computed(stage: &str) -> bool {
+    matches!(stage, STAGE_COLOR | STAGE_GEO | STAGE_FACE_PRIMARY)
+}
+
+/// The one model name a stage whose recipe is pand's own code may carry.
+/// A recipe change is a new name, and a new name needs new code.
+pub fn fixed_model(stage: &str) -> Option<&'static str> {
+    match stage {
+        STAGE_COLOR => Some(crate::signals::COLOR_MODEL),
+        STAGE_GEO => Some(crate::signals::GEO_MODEL),
+        STAGE_FACE_PRIMARY => Some("buffalo-l-primary-v1"),
+        STAGE_AFFECT => Some("face-affect-v1"),
+        _ => None,
+    }
+}
+
+/// What a stage waits for. A stage that reads other stages' records waits
+/// for each of them, by the model config names for it. Otherwise by
+/// reference property, except DINO: it writes `vectorData` like embed but
+/// sends pixels only, so it has no caption to wait for.
+pub fn gate_for(stage: &str, link: &str, cfg: &super::config::DaemonConfig) -> crate::work::Gate {
+    let need = needs(stage);
+    if !need.is_empty() {
+        return crate::work::Gate::After(
+            need.iter()
+                .map(|n| {
+                    let ref_local = link_for(n).expect("a known stage").to_string();
+                    let model = cfg.models.get(*n).map(|m| m.label()).unwrap_or_default();
+                    (ref_local, model)
+                })
+                .collect(),
+        );
+    }
     match stage {
         STAGE_DINO => crate::work::Gate::None,
         _ => crate::work::Gate::for_ref(link),
     }
 }
 
+/// The model config names for a stage this one reads.
+fn model_of(d: &Daemon, stage: &str) -> Result<String> {
+    d.cfg
+        .models
+        .get(stage)
+        .map(|m| m.label())
+        .ok_or_else(|| anyhow!("stage {stage} is not configured"))
+}
+
 /// Every stage, in the order a pass runs them.
-pub const STAGES: [&str; 7] = [
+pub const STAGES: [&str; 11] = [
     STAGE_EMBED,
     STAGE_DINO,
     STAGE_CAPTION,
@@ -84,6 +143,10 @@ pub const STAGES: [&str; 7] = [
     STAGE_SEGMENT,
     STAGE_DEPTH,
     STAGE_FACE,
+    STAGE_COLOR,
+    STAGE_GEO,
+    STAGE_FACE_PRIMARY,
+    STAGE_AFFECT,
 ];
 
 /// Run the ladder forever: ONE independent loop per enabled stage, plus one
@@ -340,7 +403,7 @@ async fn run_stage(d: Arc<Daemon>, store: Arc<StoreHandle>, stage: &'static str)
         let s = store.clone();
         let model = ep.label();
         let since = d.cfg.backfill_since.clone();
-        let gate = gate_for(stage, link);
+        let gate = gate_for(stage, link, &d.cfg);
         tokio::task::spawn_blocking(move || {
             s.pan.pending_for_gated(link, &model, gate, batch * 4, since.as_deref())
         })
@@ -482,7 +545,7 @@ async fn run_one(
     // that comes back (goodlux, 2026-11-04; `wire.rs`). Embed keeps the
     // stored bytes so every vector is one recipe; caption makes its own copy.
     let (bytes, media_type): (Vec<u8>, &str) =
-        if matches!(stage, STAGE_POSE | STAGE_SEGMENT | STAGE_DEPTH | STAGE_FACE) {
+        if matches!(stage, STAGE_POSE | STAGE_SEGMENT | STAGE_DEPTH | STAGE_FACE | STAGE_AFFECT) {
             let w = tokio::task::spawn_blocking(move || crate::wire::percept_copy(&bytes)).await??;
             (w.bytes, w.media_type)
         } else {
@@ -815,6 +878,73 @@ async fn run_one(
             let model = ep.label();
             tokio::task::spawn_blocking(move || {
                 s.pan.write_face(&id, &model, &answer, &raw).map(|_| ())
+            })
+            .await??;
+        }
+        STAGE_COLOR => {
+            let (s, id, seg) = (store.clone(), item.id.clone(), model_of(d, STAGE_SEGMENT)?);
+            tokio::task::spawn_blocking(move || s.pan.run_color_light(&id, &bytes, &seg)).await??;
+        }
+        STAGE_GEO => {
+            let (s, id) = (store.clone(), item.id.clone());
+            let (pose, face, depth, seg) = (
+                model_of(d, STAGE_POSE)?,
+                model_of(d, STAGE_FACE)?,
+                model_of(d, STAGE_DEPTH)?,
+                model_of(d, STAGE_SEGMENT)?,
+            );
+            tokio::task::spawn_blocking(move || s.pan.run_pose_geo(&id, &bytes, &pose, &face, &depth, &seg))
+                .await??;
+        }
+        STAGE_FACE_PRIMARY => {
+            let (s, id, face, model) = (store.clone(), item.id.clone(), model_of(d, STAGE_FACE)?, ep.label());
+            tokio::task::spawn_blocking(move || s.pan.run_face_primary(&id, &face, &model)).await??;
+        }
+        STAGE_AFFECT => {
+            // Only an image the face stage found a face in is sent; the
+            // rest are recorded as having nothing, with no call.
+            let model = ep.label();
+            let face = model_of(d, STAGE_FACE)?;
+            let found = {
+                let (s, id, face) = (store.clone(), item.id.clone(), face.clone());
+                tokio::task::spawn_blocking(move || s.pan.records_of(&id, crate::face::REF_LOCAL, &face)).await??
+            };
+            if found.is_empty() {
+                let (s, id) = (store.clone(), item.id.clone());
+                tokio::task::spawn_blocking(move || s.pan.write_no_vector(&id, &model)).await??;
+                return Ok(());
+            }
+            d.counters
+                .model_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let answer = d.client.face_affect(t, &bytes, media_type, meter).await?;
+            let said = answer.get("affect_model").and_then(|m| m.as_str()).unwrap_or("none");
+            if said != crate::signals::AFFECT_MODEL {
+                return Err(CallError::Transient(format!(
+                    "{WRONG_MODEL} {said} for affect, {model} is built on {}; nothing written",
+                    crate::signals::AFFECT_MODEL
+                ))
+                .into());
+            }
+            let read = crate::signals::affect_vector(&answer)
+                .map_err(|e| CallError::Transient(format!("face affect answer: {e:#}")))?;
+            let (s, id) = (store.clone(), item.id.clone());
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                match read {
+                    Some((v, summary)) => {
+                        let mut details = serde_json::Map::new();
+                        details.insert("model".into(), model.clone().into());
+                        for k in ["precision", "provider"] {
+                            if let Some(x) = answer.get(k) {
+                                details.insert(k.into(), x.clone());
+                            }
+                        }
+                        details.insert("face".into(), face.into());
+                        details.insert("reading".into(), summary);
+                        s.pan.write_embedding(&id, &model, &model, &v, &details).map(|_| ())
+                    }
+                    None => s.pan.write_no_vector(&id, &model).map(|_| ()),
+                }
             })
             .await??;
         }

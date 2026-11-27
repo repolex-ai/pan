@@ -411,7 +411,9 @@ pub struct IndexRebuildResponse {
 
 #[derive(Deserialize, ToSchema)]
 pub struct RedoBody {
-    /// The stage to run again for this image: caption, embed, dino, segment, pose, depth or face.
+    /// The stage to run again for this image: one of the stage names under
+    /// `models:` in config.yml (caption, embed, dino, segment, pose, depth,
+    /// face, color-light, pose-geo, face-primary, face-affect).
     pub stage: String,
 }
 
@@ -867,14 +869,11 @@ async fn redo(
     let Some(link) = stages::link_for(&body.stage) else {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
-            format!(
-                "{} is not a stage; one of caption, embed, dino, segment, pose, depth, face",
-                body.stage
-            ),
+            format!("{} is not a stage; one of {}", body.stage, stages::STAGES.join(", ")),
         ));
     };
-    // Two stages write vectorData (embed and dino): a redo of one forgets
-    // only its own model's vector, so the other's survives.
+    // Several stages write vectorData (embed, dino and the signals): a redo
+    // of one forgets only its own model's vector, so the others survive.
     let model = if link == "vectorData" {
         Some(d.cfg.models.get(body.stage.as_str()).map(|m| m.label()).ok_or_else(|| {
             ApiError(
@@ -1306,13 +1305,7 @@ async fn get_state(
             .unwrap_or_default()
     };
     let mut stages_out = HashMap::new();
-    for stage in [
-        stages::STAGE_EMBED,
-        stages::STAGE_DINO,
-        stages::STAGE_CAPTION,
-        stages::STAGE_POSE,
-        stages::STAGE_SEGMENT,
-    ] {
+    for stage in stages::STAGES {
         let link = stages::link_for(stage).unwrap_or_default();
         let models = present(link);
         let status = match d.cfg.models.get(stage) {

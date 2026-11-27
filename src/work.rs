@@ -28,13 +28,16 @@ pub const REF_LOCALS: [&str; 6] = [
 ];
 
 /// What a stage waits for before an image is handed to it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Gate {
     None,
     /// Segmentation grounds the nouns the caption listed.
     SceneObjects,
     /// The joint embedding embeds the captions with the pixels.
     LongCaption,
+    /// A stage that reads other stages' records waits until every one of
+    /// these (reference property, model) pairs has run on the image.
+    After(Vec<(String, String)>),
 }
 
 impl Gate {
@@ -277,6 +280,10 @@ impl WorkIndex {
         since: Option<&str>,
     ) -> Vec<PendingItem> {
         let done = self.done.get(&(ref_local.to_string(), model.to_string()));
+        let after: Vec<Option<&HashSet<String>>> = match &gate {
+            Gate::After(need) => need.iter().map(|k| self.done.get(k)).collect(),
+            _ => Vec::new(),
+        };
         let mut out = Vec::new();
         for r in &self.images {
             if out.len() >= limit {
@@ -291,10 +298,11 @@ impl WorkIndex {
             if done.is_some_and(|d| d.contains(&r.iri)) {
                 continue;
             }
-            let gated = match gate {
+            let gated = match &gate {
                 Gate::SceneObjects => !self.has_scene_objects.contains(&r.iri),
                 Gate::LongCaption => !self.has_long_caption.contains(&r.iri),
                 Gate::None => false,
+                Gate::After(_) => !after.iter().all(|d| d.is_some_and(|d| d.contains(&r.iri))),
             };
             if gated {
                 continue;
@@ -432,10 +440,15 @@ mod tests {
             1,
             "a pixels-only embedder does not wait for the caption"
         );
+        let after = Gate::After(vec![("poseData".into(), "m".into()), ("depthData".into(), "d".into())]);
+        assert!(w.pending_gated("vectorData", "geo", after.clone(), 5, None).is_empty(), "nothing has run");
         let req = vec![("poseData".to_string(), "m".to_string())];
         assert!(w.complete_candidates(&req, 5).is_empty());
         w.mark_done("poseData", "m", "https://repolex.ai/pan/Image/aaa");
         assert_eq!(w.complete_candidates(&req, 5), ["aaa"]);
+        assert!(w.pending_gated("vectorData", "geo", after.clone(), 5, None).is_empty(), "depth has not run");
+        w.mark_done("depthData", "d", "https://repolex.ai/pan/Image/aaa");
+        assert_eq!(w.pending_gated("vectorData", "geo", after, 5, None).len(), 1, "both ran");
         assert!(
             w.complete_candidates(&[], 5).is_empty(),
             "no stage enabled: nothing is complete"
