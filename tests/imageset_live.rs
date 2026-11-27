@@ -268,7 +268,7 @@ fn imagesets_work_through_a_running_pand_and_survive_a_restart() {
         let q = format!(
             "SELECT ?s WHERE {{ ?s pan:relatedToId <https://repolex.ai/pan/ImageSet/{bare}> }}"
         );
-        let found = home.pan(&["query", &q]).unwrap();
+        let found = home.pan(&["sparql", &q]).unwrap();
         assert_eq!(found.matches("/pan/Image/").count(), 2, "{found}");
 
         // Remove.
