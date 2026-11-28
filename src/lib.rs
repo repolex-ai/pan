@@ -198,12 +198,19 @@ pub(crate) struct Belongings {
 /// (atomic on the same volume). A viewer watching the folder as images land
 /// (Xee³, 2026-09-04) was reading a 3 MB PNG mid-write and showing Horae's
 /// block, which comes first in the packet, without Pan's, which comes last.
+///
+/// Each write has its own `.partial`. Two stages finishing one image at the
+/// same moment both rewrite its file; with one shared `.partial` name the
+/// second found it already renamed away ("No such file or directory"), and
+/// the two could write into one file at once.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("write_atomic: no file name in {}", path.display()))?;
-    let tmp = path.with_file_name(format!(".{name}.partial"));
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}-{n}.partial", std::process::id()));
     fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -1383,7 +1390,14 @@ pub struct Pan {
     /// duplicates are harmless, gaps are not).
     pending_touch: Mutex<std::collections::BTreeMap<u64, chrono::DateTime<chrono::FixedOffset>>>,
     touch_seq: std::sync::atomic::AtomicU64,
+    /// One media file is rewritten by one writer at a time: read, compose
+    /// from the graph, write. Two stages finishing one image together would
+    /// otherwise each read the old file, and the later write could carry an
+    /// older graph than the earlier one. Locks are shared by path hash.
+    media_locks: [Mutex<()>; MEDIA_LOCKS],
 }
+
+const MEDIA_LOCKS: usize = 64;
 
 /// One image as the changes feed reports it: its current marks and when its
 /// file was last written. A cleared mark is a row too, with the defaults.
@@ -1468,6 +1482,7 @@ impl Pan {
             changes: std::sync::atomic::AtomicU64::new(0),
             pending_touch: Mutex::new(std::collections::BTreeMap::new()),
             touch_seq: std::sync::atomic::AtomicU64::new(0),
+            media_locks: std::array::from_fn(|_| Mutex::new(())),
         };
         pan.declare_store()?;
         // The sets a person curated live in imagesets/*.xml; the graph is
@@ -4486,6 +4501,7 @@ impl Pan {
         // File: the new Descriptions go in beside the ones already there,
         // then Pan's block is re-authored from the graph as on any write.
         let land = || -> Result<()> {
+            let _held = self.media_lock(&abs);
             let existing = xmp::read_xmp_packet_from_bytes(&bytes).unwrap_or(None);
             let mut kept: Vec<String> = match &existing {
                 Some(prev) => xmp::split_descriptions(prev)
@@ -4529,6 +4545,14 @@ impl Pan {
     /// Rewrite the image's XMP from the CURRENT graph: Pan's block is
     /// re-authored, every other Description already in the file is kept
     /// verbatim, no other chunk is touched.
+    /// The lock for one media file's rewrite (see `media_locks`).
+    fn media_lock(&self, path: &Path) -> MutexGuard<'_, ()> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut h);
+        locked(&self.media_locks[(h.finish() as usize) % MEDIA_LOCKS])
+    }
+
     pub fn restamp(&self, id: &str) -> Result<()> {
         let Some(subject) = self.subject_for(id)? else {
             return Err(anyhow!("id not found: {id}"));
@@ -4554,6 +4578,9 @@ impl Pan {
             return Err(anyhow!("id not found: {subject}"));
         };
         let abs = self.layout.abs(media_path);
+        // The graph is read again under the lock, so the last writer carries
+        // every fact committed before it.
+        let _held = self.media_lock(&abs);
         // The first bytes say which kind of file this is. A video is never
         // read whole here: its XMP is the last box, found by a few seeks.
         let head = {
